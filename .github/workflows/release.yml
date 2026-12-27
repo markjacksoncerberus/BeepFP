@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  LLVM_MINGW_TAG: "20261215"
+  LLVM_MINGW_ARCHIVE: "llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64"
+
+jobs:
+  test-gate:
+    name: Release Gate — ASan/UBSan Simulation Suite
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Run 21-suite ASan/UBSan simulation harness
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror \
+            -Wno-unused-parameter -Wno-missing-field-initializers \
+            -DBEEPFP_HEADLESS_TEST -fsanitize=address,undefined \
+            -Isrc \
+            tests/sim_harness.cpp \
+            src/viewmodel/fp_animator.cpp \
+            src/viewmodel/melee_choreography.cpp \
+            src/core/config.cpp \
+            src/rpg/weapon_mods.cpp \
+            src/rpg/quest_engine.cpp \
+            src/rpg/quest_content.cpp \
+            src/rpg/quests_saga_{1..10}.cpp \
+            -o /tmp/beepfp_sim_harness
+          /tmp/beepfp_sim_harness
+
+  build-and-release:
+    name: Build & Publish Win64 Release
+    needs: test-gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build & packaging tools
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build xz-utils zip
+
+      - name: Cache llvm-mingw toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: .toolchain/llvm-mingw
+          key: llvm-mingw-${{ env.LLVM_MINGW_TAG }}-x86_64
+
+      - name: Download llvm-mingw toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .toolchain
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${LLVM_MINGW_ARCHIVE}.tar.xz" \
+            -o /tmp/llvm-mingw.tar.xz
+          tar -xf /tmp/llvm-mingw.tar.xz -C .toolchain
+          mv ".toolchain/${LLVM_MINGW_ARCHIVE}" .toolchain/llvm-mingw
+          rm -f /tmp/llvm-mingw.tar.xz
+
+      - name: Build release BeepFP_x64.dll
+        run: ./build.sh
+
+      - name: Verify exports & package release bundle
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          EXPORTS="$(.toolchain/llvm-mingw/bin/llvm-objdump -p build/BeepFP_x64.dll)"
+          echo "$EXPORTS" | grep -q "dllStartPlugin"
+          echo "$EXPORTS" | grep -q "dllStopPlugin"
+
+          STAGE="dist/BeepFP-${TAG}-win64"
+          mkdir -p "$STAGE"
+          cp build/BeepFP_x64.dll "$STAGE/"
+          cp HOW_TO_INSTALL.txt INSTALL.bat UNINSTALL.bat install.ps1 deploy.sh README.md LICENSE "$STAGE/"
+          chmod +x "$STAGE/deploy.sh"
+
+          (cd "$STAGE" && sha256sum BeepFP_x64.dll > SHA256SUMS.txt)
+          (cd dist && zip -r "BeepFP-${TAG}-win64.zip" "BeepFP-${TAG}-win64")
+          cp build/BeepFP_x64.dll "dist/BeepFP_x64.dll"
+          (cd dist && sha256sum "BeepFP-${TAG}-win64.zip" BeepFP_x64.dll > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: BeepFP ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ inputs.prerelease || contains(steps.meta.outputs.tag, '-') }}
+          files: |
+            dist/BeepFP-${{ steps.meta.outputs.tag }}-win64.zip
+            dist/BeepFP_x64.dll
+            dist/SHA256SUMS.txt

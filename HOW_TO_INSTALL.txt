@@ -1,0 +1,45 @@
+========================================================================
+  BeepFP — First-Person & 3rd-Person Action RPG Mod for Kenshi (1.0.68)
+========================================================================
+
+EASY 3-STEP INSTALL (WINDOWS)
+-----------------------------
+1. Extract this entire ZIP file to any folder (do NOT run directly
+   from inside the zipped preview window).
+2. Double-click  INSTALL.bat
+   - It automatically finds your Kenshi installation (Steam or GOG),
+     backs up your original files, and sets everything up.
+   - If Windows SmartScreen asks, click "More info" -> "Run anyway".
+3. Launch Kenshi normally!
+
+To uninstall cleanly at any time, double-click  UNINSTALL.bat
+
+
+EASY INSTALL (LINUX / STEAM DECK — STEAM PROTON)
+------------------------------------------------
+1. Extract this ZIP file anywhere.
+2. Open a terminal in the extracted folder and run:
+       ./deploy.sh
+3. Launch Kenshi via Steam as normal!
+
+To uninstall cleanly at any time, run:
+       ./deploy.sh --uninstall
+
+
+QUICK CONTROLS IN-GAME
+----------------------
+  Right Alt       Toggle First-Person / 3rd-Person Action Mode
+  Mouse Wheel     Zoom smoothly between 1st-Person and 3rd-Person
+  W A S D         Move (Shift = Sprint, C = Sneak, Space = Jump)
+  Left Click      Tap = Combo attack | Hold = Heavy Charged Attack
+  Right Click     Block / Timed Perfect Parry / Crossbow Iron Sights
+  R               Draw / Sheathe weapon
+  F               Switch Primary / Secondary weapon
+  Q               Dodge
+  E               Talk to NPC / Loot (1-9 chooses dialogue replies)
+  L               Open Chronicles Quest Journal (105 Quest Chains!)
+  F7 / O          Weapon Modding Workbench (F7) / Cycle Scopes (O)
+  F10             Settings & HUD Menu
+
+Have fun! For updates, source code, and bug reports:
+  https://github.com/markjacksoncerberus/BeepFP

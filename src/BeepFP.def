@@ -1,0 +1,5 @@
+LIBRARY BeepFP_x64
+EXPORTS
+    dllStartPlugin
+    dllStopPlugin
+    ?startPlugin@@YAXXZ = reKenshiStartPlugin

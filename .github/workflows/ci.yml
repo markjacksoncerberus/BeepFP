@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  LLVM_MINGW_TAG: "20261215"
+  LLVM_MINGW_ARCHIVE: "llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64"
+
+jobs:
+  build-windows-dll:
+    name: Build BeepFP_x64.dll (Win64 llvm-mingw)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build xz-utils
+
+      - name: Cache llvm-mingw toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: .toolchain/llvm-mingw
+          key: llvm-mingw-${{ env.LLVM_MINGW_TAG }}-x86_64
+
+      - name: Download llvm-mingw toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .toolchain
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${LLVM_MINGW_ARCHIVE}.tar.xz" \
+            -o /tmp/llvm-mingw.tar.xz
+          tar -xf /tmp/llvm-mingw.tar.xz -C .toolchain
+          mv ".toolchain/${LLVM_MINGW_ARCHIVE}" .toolchain/llvm-mingw
+          rm -f /tmp/llvm-mingw.tar.xz
+
+      - name: Build BeepFP_x64.dll
+        run: ./build.sh
+
+      - name: Verify Ogre plugin exports & generate SHA-256
+        run: |
+          EXPORTS="$(.toolchain/llvm-mingw/bin/llvm-objdump -p build/BeepFP_x64.dll)"
+          echo "$EXPORTS" | grep -q "dllStartPlugin"
+          echo "$EXPORTS" | grep -q "dllStopPlugin"
+          (cd build && sha256sum BeepFP_x64.dll > SHA256SUMS.txt)
+          cat build/SHA256SUMS.txt
+
+      - name: Upload BeepFP_x64.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeepFP_x64-win64
+          path: |
+            build/BeepFP_x64.dll
+            build/SHA256SUMS.txt
+
+  headless-asan-tests:
+    name: Headless ASan/UBSan Simulation Suite (37k+ checks)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Compile & run 21-suite ASan/UBSan simulation harness
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror \
+            -Wno-unused-parameter -Wno-missing-field-initializers \
+            -DBEEPFP_HEADLESS_TEST -fsanitize=address,undefined \
+            -Isrc \
+            tests/sim_harness.cpp \
+            src/viewmodel/fp_animator.cpp \
+            src/viewmodel/melee_choreography.cpp \
+            src/core/config.cpp \
+            src/rpg/weapon_mods.cpp \
+            src/rpg/quest_engine.cpp \
+            src/rpg/quest_content.cpp \
+            src/rpg/quests_saga_{1..10}.cpp \
+            -o /tmp/beepfp_sim_harness
+          /tmp/beepfp_sim_harness
