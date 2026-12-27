@@ -56,6 +56,8 @@ struct FPViewmodelPose {
     const char* activeMoveName = "";
     bool isBlocking = false;
     bool parryFlash = false;
+    HealAnimMode healMode = HealAnimMode::None;
+    float healBlend = 0.0f;
 
     Transform3D leftArm;
     Transform3D rightArm;
@@ -173,7 +175,8 @@ public:
         float adsSpeedMult = 1.0f,
         float swayMult = 1.0f,
         bool enclosedScopeActive = false,
-        float heavyChargeFrac = 0.0f);
+        float heavyChargeFrac = 0.0f,
+        HealAnimMode healMode = HealAnimMode::None);
 
     const FPViewmodelPose& GetPose() const { return pose_; }
     bool IsActionActive() const {
@@ -183,9 +186,11 @@ public:
                action_ != FPAnimAction::ParryDeflect;
     }
     bool IsInHitstop() const { return hitstopTimer_ > 0.0f; }
-    bool IsAnyAnimPlaying() const { return action_ != FPAnimAction::Idle || reloadBlend_ > 0.02f || heavyChargeBlend_ > 0.02f; }
+    bool IsAnyAnimPlaying() const { return action_ != FPAnimAction::Idle || reloadBlend_ > 0.02f || heavyChargeBlend_ > 0.02f || healBlend_ > 0.02f; }
+    bool IsHealingActive() const { return healBlend_ > 0.02f; }
+    HealAnimMode GetActiveHealMode() const { return activeHealMode_; }
     bool IsCombatPoseActive(bool isBlocking) const {
-        return action_ != FPAnimAction::Idle || isBlocking || blockBlend_ > 0.03f || reloadBlend_ > 0.03f || heavyChargeBlend_ > 0.03f;
+        return action_ != FPAnimAction::Idle || isBlocking || blockBlend_ > 0.03f || reloadBlend_ > 0.03f || heavyChargeBlend_ > 0.03f || healBlend_ > 0.03f;
     }
     float GetBlockBlend() const { return blockBlend_; }
     float GetReloadBlend() const { return reloadBlend_; }
@@ -239,6 +244,9 @@ private:
     float heavyChargeBlend_ = 0.0f;
     float reloadBlend_ = 0.0f;
     float reloadFrac_ = 0.0f;
+    float healBlend_ = 0.0f;
+    float healPhase_ = 0.0f;
+    HealAnimMode activeHealMode_ = HealAnimMode::None;
     float airBlend_ = 0.0f;
     bool  reloadBoltImpulseFired_ = false;
     CrossbowModelId lastCrossbowModel_ = XBOW_JUNKBOW;

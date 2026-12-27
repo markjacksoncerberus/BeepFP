@@ -453,6 +453,7 @@ void FPHud::CaptureSnapshot() {
     if (IsValidPtr(ch)) {
         next.valid = true;
         next.rpgState = kenshi.GetCharRpgState(ch);
+        next.activeHealMode = kenshi.GetPlayerHealMode();
 
         const char* nm = kenshi.GetCharacterName(ch);
         next.charName = (nm && *nm) ? nm : "Wanderer";
@@ -1133,6 +1134,26 @@ void FPHud::DrawDirectionalCrosshair(
         dl->AddRect(pMin, pMax, WithAlpha(col, 190), 3.0f, 1.0f);
         DrawShadowText(dl, font, 11.5f, ImVec2(pMin.x + 8.0f, pMin.y + 3.0f), col, cLbl);
         cursorY += ph + 5.0f;
+    } else if (HealAnimMode healMode = GetKenshi().GetPlayerHealMode(); healMode != HealAnimMode::None) {
+        const char* hLbl = "APPLYING FIRST AID";
+        ImU32 hCol = IM_COL32(138, 224, 152, 245);
+        switch (healMode) {
+            case HealAnimMode::MedicSelf:   hLbl = "BANDAGING SELF";        hCol = IM_COL32(138, 224, 152, 245); break;
+            case HealAnimMode::MedicOther:  hLbl = "TREATING ALLY";         hCol = IM_COL32(138, 224, 152, 245); break;
+            case HealAnimMode::RepairSelf:  hLbl = "REPAIRING SELF";        hCol = kColRoboticCyan; break;
+            case HealAnimMode::RepairOther: hLbl = "REPAIRING SKELETON";    hCol = kColRoboticCyan; break;
+            case HealAnimMode::None:
+            default: break;
+        }
+        ImVec2 tsz = MeasureText(font, 12.0f, hLbl);
+        float pw = tsz.x + 18.0f;
+        float ph = tsz.y + 7.0f;
+        ImVec2 pMin(cx - pw * 0.5f, cursorY);
+        ImVec2 pMax(cx + pw * 0.5f, cursorY + ph);
+        dl->AddRectFilled(pMin, pMax, IM_COL32(12, 18, 16, 200), 3.0f);
+        dl->AddRect(pMin, pMax, WithAlpha(hCol, 210), 3.0f, 1.2f);
+        DrawShadowText(dl, font, 12.0f, ImVec2(pMin.x + 9.0f, pMin.y + 3.5f), hCol, hLbl);
+        cursorY += ph + 6.0f;
     }
 
     // Contextual Interaction Prompt Pill (e.g., "[E] Talk to Barman")

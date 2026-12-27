@@ -52,6 +52,7 @@ using FnOgreLogDtor   = void (*)(void*);
 using FnDrawWeapon    = bool (*)(void*, void*, MsvcString*);
 using FnGunFire       = void (*)(void*, void*, void*, int, const Vec3*);
 using FnHitByHarpoon  = bool (*)(void*, void*, void*, bool);
+using FnXpFirstAid    = void (*)(void*, void*, float, int);
 
 FnMainLoop      g_origMainLoop      = nullptr;
 FnCamUpdate     g_origCamUpdate     = nullptr;
@@ -70,6 +71,7 @@ FnSheatheWeapon g_origSheatheWeapon = nullptr;
 FnDrawWeapon    g_origDrawWeapon    = nullptr;
 FnGunFire       g_origGunFire       = nullptr;
 FnHitByHarpoon  g_origHitByHarpoon  = nullptr;
+FnXpFirstAid    g_origXpFirstAid    = nullptr;
 FnSplashAddLogo g_origSplashAddLogo = nullptr;
 FnSaveLoadGame  g_origSaveLoadGame  = nullptr;
 FnSaveMgrUpdate g_origSaveMgrUpdate = nullptr;
@@ -143,6 +145,7 @@ void WipeAllCachedPointersOnly() {
     GetQuestEngine().ResetOnWorldUnload();
     GetKenshi().ClearActiveCharacters();
     GetKenshi().ResetCustomHitContext();
+    GetKenshi().ResetPlayerHealState();
     g_swallowedMouseDown[0] = g_swallowedMouseDown[1] = g_swallowedMouseDown[2] = false;
 }
 
@@ -609,8 +612,9 @@ void HookedMainLoop(void* gameWorld, float dt) {
 
     g_origMainLoop(gameWorld, dt);
 
-    // Age out despawned characters ONLY while simulation is unpaused (MedicalSystem::update pauses too!)
+    // Age out despawned characters & active first-aid holdoff ONLY while simulation is unpaused
     if (!kenshi.IsGamePaused()) {
+        kenshi.TickPlayerHealState(dt);
         kenshi.PruneActiveCharacters();
     }
 }
@@ -634,6 +638,17 @@ void HookedMedUpdate(void* medSys, float dt) {
         }
     }
     g_origMedUpdate(medSys, dt);
+}
+
+void HookedXpFirstAid(void* charStats, void* patient, float time, int medicStat) {
+    ScopedHookFlight flight;
+    if (!GetKenshi().IsWorldTransitioning() && IsValidPtr(charStats) && IsValidPtr(patient)) {
+        void* healer = ReadField<void*>(charStats, 0x10, nullptr); // CharStats::me
+        if (IsValidPtr(healer)) {
+            GetKenshi().NotifyPlayerFirstAid(healer, patient, medicStat);
+        }
+    }
+    g_origXpFirstAid(charStats, patient, time, medicStat);
 }
 
 void HookedMedApplyDmg(void* medSys, void* part, const KenshiDamages* dmg, bool loadingSavestate, bool canSever, const Vec3* force) {
@@ -1029,6 +1044,7 @@ DWORD WINAPI InitThread(LPVOID) {
     InstallHook("GameWorld::mainLoop",      rva.mainLoop,       reinterpret_cast<void*>(&HookedMainLoop),    &g_origMainLoop);
     InstallHook("CameraClass::update",      rva.camUpdate,      reinterpret_cast<void*>(&HookedCamUpdate),   &g_origCamUpdate);
     InstallHook("MedicalSystem::update",    rva.medUpdate,      reinterpret_cast<void*>(&HookedMedUpdate),   &g_origMedUpdate);
+    InstallHook("CharStats::xpFirstAid",    rva.xpFirstAid,     reinterpret_cast<void*>(&HookedXpFirstAid),  &g_origXpFirstAid);
     InstallHook("MedicalSystem::applyDmg",  rva.medApplyDamage, reinterpret_cast<void*>(&HookedMedApplyDmg), &g_origMedApplyDmg);
     InstallHook("Character::hitByMelee",    rva.hitByMeleeAttack, reinterpret_cast<void*>(&HookedHitByMelee), &g_origHitByMelee);
     InstallHook("CombatClass::go",          rva.combatGo,       reinterpret_cast<void*>(&HookedCombatGo),    &g_origCombatGo);

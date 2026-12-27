@@ -1412,7 +1412,8 @@ void ManualCombat::Update(float dt) {
             activeMods.adsSpeedMult,
             activeMods.swayMult,
             enclosedScope,
-            heavyChargeFrac_);
+            heavyChargeFrac_,
+            kenshi.GetPlayerHealMode());
     }
 
     // --- Sync Active Hit Window Directly With Animated FP Viewmodel (Supporting True 2-Hit Multi-Impact Specials!) ---

@@ -11,6 +11,7 @@ using FnNodeSetOri4f       = void (*)(void*, float, float, float, float);
 using FnNodeSetScale3f     = void (*)(void*, float, float, float);
 using FnNodeGetDerPos      = Vec3* (*)(void*, Vec3*);
 using FnNodeGetDerOri      = Quat* (*)(void*, Quat*);
+using FnNodeGetDerScale    = Vec3* (*)(void*, Vec3*);
 using FnNodeGetFullXform   = const Mat4* (*)(void*);
 using FnCamGetViewMat      = const Mat4* (*)(void*);
 using FnCamGetDerVec       = Vec3* (*)(void*, Vec3*);
@@ -54,6 +55,7 @@ struct OgreFns {
     FnNodeSetScale3f     nodeSetScale = nullptr;
     FnNodeGetDerPos      nodeGetDerPos = nullptr;
     FnNodeGetDerOri      nodeGetDerOri = nullptr;
+    FnNodeGetDerScale    nodeGetDerScale = nullptr;
     FnNodeGetFullXform   nodeGetFullXformUpd = nullptr;
     FnCamGetViewMat      camGetViewMat = nullptr;
     FnCamGetDerVec       camGetDerDir = nullptr;
@@ -79,6 +81,7 @@ struct OgreFns {
     FnOldNodeSetOri4f    oldNodeSetOri = nullptr;
     FnOldNodeGetPos      oldNodeGetDerPos = nullptr;
     FnOldNodeGetOri      oldNodeGetDerOri = nullptr;
+    FnOldNodeGetPos      oldNodeGetDerScale = nullptr;
     FnOldNodeRotateQ     oldNodeRotateQ = nullptr;
     FnOldNodeNeedUpd     oldNodeNeedUpd = nullptr;
     FnOldNodeResetInit   oldNodeResetInit = nullptr;
@@ -124,6 +127,9 @@ bool OgreBridge::Init() {
     Resolve(mod, g_fn.nodeGetDerOri,           "?_getDerivedOrientationUpdated@Node@Ogre@@QEAA?AVQuaternion@2@XZ");
     if (!g_fn.nodeGetDerOri)
         Resolve(mod, g_fn.nodeGetDerOri,       "?_getDerivedOrientation@Node@Ogre@@QEBA?AVQuaternion@2@XZ");
+    Resolve(mod, g_fn.nodeGetDerScale,         "?_getDerivedScaleUpdated@Node@Ogre@@QEAA?AVVector3@2@XZ");
+    if (!g_fn.nodeGetDerScale)
+        Resolve(mod, g_fn.nodeGetDerScale,     "?_getDerivedScale@Node@Ogre@@QEBA?AVVector3@2@XZ");
     Resolve(mod, g_fn.nodeGetFullXformUpd,     "?_getFullTransformUpdated@Node@Ogre@@QEAAAEBVMatrix4@2@XZ");
     Resolve(mod, g_fn.camGetViewMat,           "?getViewMatrix@Camera@Ogre@@UEBAAEBVMatrix4@2@XZ");
     Resolve(mod, g_fn.camGetDerDir,            "?getDerivedDirection@Camera@Ogre@@QEBA?AVVector3@2@XZ");
@@ -149,6 +155,7 @@ bool OgreBridge::Init() {
     Resolve(mod, g_fn.oldNodeSetOri,           "?setOrientation@OldNode@Ogre@@UEAAXMMMM@Z");
     Resolve(mod, g_fn.oldNodeGetDerPos,        "?_getDerivedPosition@OldNode@Ogre@@UEBAAEBVVector3@2@XZ");
     Resolve(mod, g_fn.oldNodeGetDerOri,        "?_getDerivedOrientation@OldNode@Ogre@@UEBAAEBVQuaternion@2@XZ");
+    Resolve(mod, g_fn.oldNodeGetDerScale,      "?_getDerivedScale@OldNode@Ogre@@UEBAAEBVVector3@2@XZ");
     Resolve(mod, g_fn.oldNodeRotateQ,          "?rotate@OldNode@Ogre@@UEAAXAEBVQuaternion@2@W4TransformSpace@12@@Z");
     Resolve(mod, g_fn.oldNodeNeedUpd,          "?needUpdate@OldNode@Ogre@@UEAAX_N@Z");
     Resolve(mod, g_fn.oldNodeResetInit,        "?resetToInitialState@OldNode@Ogre@@UEAAXXZ");
@@ -200,6 +207,12 @@ Vec3 OgreBridge::NodeGetDerivedPosition(void* node) const {
 Quat OgreBridge::NodeGetDerivedOrientation(void* node) const {
     Quat out{};
     if (IsValidPtr(node) && g_fn.nodeGetDerOri) g_fn.nodeGetDerOri(node, &out);
+    return out;
+}
+
+Vec3 OgreBridge::NodeGetDerivedScale(void* node) const {
+    Vec3 out{1.0f, 1.0f, 1.0f};
+    if (IsValidPtr(node) && g_fn.nodeGetDerScale) g_fn.nodeGetDerScale(node, &out);
     return out;
 }
 
@@ -349,6 +362,12 @@ Quat OgreBridge::OldNodeGetDerivedOrientation(void* oldNode) const {
     if (!IsValidPtr(oldNode) || !g_fn.oldNodeGetDerOri) return {};
     const Quat* q = g_fn.oldNodeGetDerOri(oldNode);
     return IsValidPtr(q) ? *q : Quat{};
+}
+
+Vec3 OgreBridge::OldNodeGetDerivedScale(void* oldNode) const {
+    if (!IsValidPtr(oldNode) || !g_fn.oldNodeGetDerScale) return {1.0f, 1.0f, 1.0f};
+    const Vec3* s = g_fn.oldNodeGetDerScale(oldNode);
+    return (IsValidPtr(s) && s->IsFinite()) ? *s : Vec3{1.0f, 1.0f, 1.0f};
 }
 
 void OgreBridge::OldNodeRotateQuat(void* oldNode, const Quat& q, int transformSpace) const {

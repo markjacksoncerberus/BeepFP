@@ -21,6 +21,14 @@ struct HealthPartInfo {
     const char* label = "Part";
 };
 
+enum class HealAnimMode : uint8_t {
+    None = 0,
+    MedicSelf,
+    MedicOther,
+    RepairSelf,
+    RepairOther
+};
+
 enum WeaponStyle : int {
     WSTYLE_UNARMED  = 0,
     WSTYLE_KATANA   = 1,
@@ -258,6 +266,12 @@ public:
     bool     IsInCharacterEditor() const;
     void     SanitizeNativeStateBeforeWorldReset() const;
 
+    // Live First Aid / Robotics Repair detection (driven by CharStats::xpFirstAid hook!)
+    void         NotifyPlayerFirstAid(void* healer, void* patient, int medicStat);
+    void         TickPlayerHealState(float dt);
+    void         ResetPlayerHealState();
+    HealAnimMode GetPlayerHealMode() const { return playerHealMode_.load(std::memory_order_acquire); }
+
 private:
     struct ActiveCharEntry {
         void* ch;
@@ -269,6 +283,9 @@ private:
     CustomHitContext customHitCtx_;
     std::atomic<bool> worldTransitioning_{false};
     std::atomic<uint64_t> worldGen_{0};
+    std::atomic<HealAnimMode> playerHealMode_{HealAnimMode::None};
+    float playerHealHoldTimer_ = 0.0f;
+    void* playerHealChar_ = nullptr;
 };
 
 KenshiAPI& GetKenshi();

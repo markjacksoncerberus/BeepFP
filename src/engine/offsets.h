@@ -154,6 +154,7 @@ struct EngineRVAs {
     uintptr_t charTeleport          = 0x5C84E0; // Character teleport+facing placement (commit jump landing)
     uintptr_t faceDirection         = 0x665250; // CharMovement::faceDirection(Vec3&)
     uintptr_t xpRunning             = 0x8C6660; // CharStats::xpRunning(float dt, float speed)
+    uintptr_t xpFirstAid            = 0x8C6130; // CharStats::xpFirstAid(Character* patient, float time, StatsEnumerated stat)
     uintptr_t raycast               = 0x9B39D0; // Physics raycast
     uintptr_t keyPressed            = 0x82B010; // OIS KeyListener::keyPressed
 

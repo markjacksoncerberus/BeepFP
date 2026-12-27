@@ -304,6 +304,7 @@ void FirstPersonViewmodel::ResetOnWorldUnload() {
     spineBaseValid_ = false;
     pelvisBaseValid_ = false;
     airChestTuckBlend_ = 0.0f;
+    sceneNodeYOffset_ = 0.0f;
     lastQpc_ = 0;
     lastIkTick_ = 0;
     ikLoggedOnce_ = false;
@@ -364,6 +365,7 @@ void FirstPersonViewmodel::RestoreAll() {
     spineBaseValid_ = false;
     pelvisBaseValid_ = false;
     airChestTuckBlend_ = 0.0f;
+    sceneNodeYOffset_ = 0.0f;
     lastQpc_ = 0;
     lastIkTick_ = 0;
     ikLoggedOnce_ = false;
@@ -549,29 +551,52 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
 
     // Compute world <-> character skeleton space transform matching AnimationClass::getBoneWorldPosition (0x5B1C50):
     //   worldPos = scenePos + sceneOri.Rotate(boneLocal * charScale)
-    // While airborne, anchor directly to GetWasdMovement().GetAirbornePos() so body, arms, and camera
-    // stay 100% locked together with ZERO forward body shift or neckhole distortion!
+    // CRITICAL FOR EXTRA-LARGE / LONG-LEGGED CHARACTERS:
+    //   Kenshi shifts Ogre SceneNode X/Z by floating-origin zone coordinates (making 3D distance
+    //   |sp - rootPos| large), while sp.y is ALWAYS exact world Y INCLUDING the character's vertical
+    //   leg-length/height SceneNode lift (e.g. +4.50u on tall characters vs +0.50u on standard humans!).
+    //   Always honor sp.y when |sp.y - rootPos.y| < 35.0f so the camera & arms never drop into the chest!
     bool airborneNow = GetWasdMovement().IsAirborne();
     Vec3 rootPos = airborneNow
         ? GetWasdMovement().GetAirbornePos()
         : GetKenshi().GetCharacterPosition(targetChar_);
     float charScale = GetCharacterScale(targetChar_);
+    Vec3 snScale{charScale, charScale, charScale};
     Vec3 charPos = rootPos;
     Quat charOri{};
     bool usedScenePos = false;
     if (IsValidPtr(targetSceneNode_)) {
         Vec3 sp = ogre.NodeGetDerivedPosition(targetSceneNode_);
         Quat so = ogre.NodeGetDerivedOrientation(targetSceneNode_);
-        if (airborneNow) {
-            // Hard-sync Ogre SceneNode to jumpPos_ right before skinning so the body mesh NEVER lags
-            // 1-2 frames above the falling 1st-person camera!
-            if (sp.IsFinite() && (sp - rootPos).LengthSq() < 225.0f) {
-                ogre.NodeSetPosition(targetSceneNode_, rootPos);
+        Vec3 ss = ogre.NodeGetDerivedScale(targetSceneNode_);
+        if (ss.IsFinite() && ss.x >= 0.35f && ss.x <= 3.0f &&
+            ss.y >= 0.35f && ss.y <= 3.0f && ss.z >= 0.35f && ss.z <= 3.0f) {
+            float avgSs = (ss.x + ss.y + ss.z) / 3.0f;
+            if (std::fabs(avgSs - 1.0f) > 0.01f) {
+                snScale = ss;
+                charScale = avgSs;
             }
-            charPos = rootPos;
-        } else if (sp.IsFinite() && (sp - rootPos).LengthSq() < 100.0f) {
-            charPos = sp;
-            usedScenePos = true;
+        }
+        if (airborneNow) {
+            // Preserve standing leg-length SceneNode Y lift while airborne so jumping on tall
+            // characters never dips the camera or pops the body mesh!
+            Vec3 airScenePos = rootPos + Vec3{0.0f, sceneNodeYOffset_, 0.0f};
+            if (sp.IsFinite() && (sp - airScenePos).LengthSq() < 225.0f) {
+                ogre.NodeSetPosition(targetSceneNode_, airScenePos);
+            }
+            charPos = airScenePos;
+        } else if (sp.IsFinite()) {
+            if ((sp - rootPos).LengthSq() < 100.0f) {
+                charPos = sp;
+                usedScenePos = true;
+                if (std::fabs(sp.y - rootPos.y) < 35.0f) {
+                    sceneNodeYOffset_ = sp.y - rootPos.y;
+                }
+            } else if (std::fabs(sp.y - rootPos.y) < 35.0f) {
+                charPos.y = sp.y;
+                sceneNodeYOffset_ = sp.y - rootPos.y;
+                usedScenePos = true;
+            }
         }
         if (std::isfinite(so.w) && std::isfinite(so.x) && std::isfinite(so.y) && std::isfinite(so.z) &&
             (so.w*so.w + so.x*so.x + so.y*so.y + so.z*so.z) > 0.25f) {
@@ -585,13 +610,52 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
         charOri = Quat::FromAxisAngle({0, 1, 0}, std::atan2(flatFwd.x, flatFwd.z));
     }
     Quat invCharOri = charOri.Inverse();
-    float invScale = 1.0f / charScale;
+    float invScale = 1.0f / std::max(0.35f, charScale);
+
+    // Measure live anatomical proportions (height, shoulder/torso bulk, hand size) BEFORE head collapse!
+    float bodyBulk = 1.0f;
+    float handBulk = 1.0f;
+    float heightScale = 1.0f;
+    if (IsValidPtr(bones_.rUpperArm) && IsValidPtr(bones_.lUpperArm)) {
+        Vec3 rShP = ogre.OldNodeGetDerivedPosition(bones_.rUpperArm);
+        Vec3 lShP = ogre.OldNodeGetDerivedPosition(bones_.lUpperArm);
+        if (rShP.IsFinite() && lShP.IsFinite()) {
+            float shWidth = (rShP - lShP).Length() * charScale;
+            if (std::isfinite(shWidth) && shWidth > 1.2f && shWidth < 14.0f) {
+                bodyBulk = std::max(bodyBulk, shWidth / 3.15f);
+            }
+        }
+    }
+    if (IsValidPtr(bones_.spine2)) {
+        Vec3 s2s = ogre.OldNodeGetDerivedScale(bones_.spine2);
+        float maxS2 = std::max({std::fabs(s2s.x), std::fabs(s2s.y), std::fabs(s2s.z)}) * charScale;
+        if (std::isfinite(maxS2) && maxS2 >= 0.4f && maxS2 <= 3.0f) {
+            bodyBulk = std::max(bodyBulk, maxS2);
+        }
+    }
+    if (IsValidPtr(bones_.rHand)) {
+        Vec3 hs = ogre.OldNodeGetDerivedScale(bones_.rHand);
+        float maxH = std::max({std::fabs(hs.x), std::fabs(hs.y), std::fabs(hs.z)}) * charScale;
+        if (std::isfinite(maxH) && maxH >= 0.4f && maxH <= 3.0f) {
+            handBulk = maxH;
+        }
+    }
+    bodyBulk = std::clamp(bodyBulk, 0.85f, 2.25f);
+    handBulk = std::clamp(handBulk, 0.80f, 2.50f);
 
     // 1. Capture the TRUE, un-collapsed, un-tucked Bip01 Head world position for stable eye level!
-    if (isNewTick && IsValidPtr(bones_.head)) {
+    if (IsValidPtr(bones_.head)) {
         Vec3 headLocal = ogre.OldNodeGetDerivedPosition(bones_.head);
-        Vec3 headWorld = charPos + charOri.Rotate(headLocal * charScale);
-        cam.SetTrueHeadWorldPos(headWorld);
+        Vec3 headScaled{headLocal.x * snScale.x, headLocal.y * snScale.y, headLocal.z * snScale.z};
+        Vec3 headWorld = charPos + charOri.Rotate(headScaled);
+        float headAboveRoot = headWorld.y - rootPos.y;
+        if (std::isfinite(headAboveRoot) && headAboveRoot > 8.0f && headAboveRoot < 60.0f) {
+            heightScale = std::clamp(headAboveRoot / 17.4f, 0.75f, 2.25f);
+        }
+        if (isNewTick) {
+            cam.SetTrueHeadWorldPos(headWorld);
+            cam.SetCharacterProportions(heightScale, bodyBulk);
+        }
     }
 
     // 2. NUCLEAR NECK-UP COLLAPSE (1st-Person View ONLY — restored cleanly in 3rd-Person Action Cam!):
@@ -888,9 +952,12 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
 
             float dropNeeded = 0.0f;
             float backNeeded = 0.0f;
-            const float minNeckBelowEye   = (2.65f + 0.90f * airChestTuckBlend_) * invScale;
-            const float minSpine2BelowEye = (3.65f + 1.15f * airChestTuckBlend_) * invScale;
-            const float minChestBackDist  = (1.10f + 0.85f * airChestTuckBlend_) * invScale;
+            // Scale clearance floor UP with live torso/shoulder bulk so giant boxy chests stay cleanly
+            // below & behind the 1P lens (1.0x standard humans remain unchanged!)
+            const float bulkTuck = std::max(1.0f, bodyBulk);
+            const float minNeckBelowEye   = (2.65f * bulkTuck + 0.90f * airChestTuckBlend_) * invScale;
+            const float minSpine2BelowEye = (3.65f * bulkTuck + 1.15f * airChestTuckBlend_) * invScale;
+            const float minChestBackDist  = (1.10f * bulkTuck + std::max(0.0f, bulkTuck - 1.0f) * 1.45f + 0.85f * airChestTuckBlend_) * invScale;
 
             if (IsValidPtr(bones_.neck)) {
                 Vec3 neckP = ogre.OldNodeGetDerivedPosition(bones_.neck);
@@ -920,9 +987,12 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             }
 
             // Always apply a subtle extra downward/rearward clearance floor during airborne jumps
-            // so collarbone armor/shirts stay completely below the lower frame edge!
-            dropNeeded = std::clamp(std::max(dropNeeded, 1.35f * airChestTuckBlend_ * invScale), 0.0f, 4.8f * invScale);
-            backNeeded = std::clamp(std::max(backNeeded, 0.75f * airChestTuckBlend_ * invScale), 0.0f, 2.8f * invScale);
+            // (and gentle baseline rearward clearance on ultra-bulky chests so armor/pecs never fill the view!)
+            float baseBulkBack = std::max(0.0f, bulkTuck - 1.10f) * 1.25f * invScale;
+            float maxDrop = (4.8f + std::max(0.0f, bulkTuck - 1.0f) * 3.0f) * invScale;
+            float maxBack = (2.8f + std::max(0.0f, bulkTuck - 1.0f) * 2.5f) * invScale;
+            dropNeeded = std::clamp(std::max(dropNeeded, 1.35f * airChestTuckBlend_ * invScale), 0.0f, maxDrop);
+            backNeeded = std::clamp(std::max({backNeeded, baseBulkBack, 0.75f * airChestTuckBlend_ * invScale}), 0.0f, maxBack);
 
             if (dropNeeded > 0.01f || backNeeded > 0.01f) {
                 Vec3 tuckDelta = Vec3{0.0f, -dropNeeded, 0.0f} - flatFSkel * backNeeded;
@@ -935,13 +1005,26 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
 
     // Compute hand targets in skeleton space first so clavicles can organically assist extended reaches!
     // Crossbows use precision studio-calibrated iron-sight coords (zero melee vmHeight/vmForward offset!).
+    // For extra-large/bulky characters, preserve their authentically huge hand size while shifting resting/running
+    // fists slightly lower & wider so massive knuckles frame cleanly in the lower screen instead of center screen!
     Vec3 vmUserOff = isCrossbow
         ? Vec3{}
         : (usingFpView
             ? Vec3{0.0f, cfg.vmHeightOffset * 0.06f, cfg.vmForwardOffset * 0.020f}
             : Vec3{0.0f, 0.0f, 0.04f});
-    Vec3 rHandTarget = viewToSkelPos(pose.rightArm.pos + vmUserOff);
-    Vec3 lHandTarget = viewToSkelPos(pose.leftArm.pos  + vmUserOff);
+    float armSizeRatio  = (measuredArmLen * charScale) / 6.09f;
+    float bigHandExcess = std::clamp(std::max({handBulk - 1.06f, armSizeRatio - 1.06f, (bodyBulk - 1.12f) * 0.65f}), 0.0f, 1.15f);
+    Vec3 bigHandNormR{};
+    Vec3 bigHandNormL{};
+    if (usingFpView && !isCrossbow && bigHandExcess > 0.005f) {
+        float actionDamp = (GetFPAnimator().IsAnyAnimPlaying() || GetFPAnimator().IsHealingActive()) ? 0.30f : 1.0f;
+        float armedScale = armed ? 0.45f : 1.00f;
+        float w = bigHandExcess * actionDamp * armedScale;
+        bigHandNormR = { 0.055f * w, -0.145f * w, 0.050f * w};
+        bigHandNormL = {-0.055f * w, -0.145f * w, 0.050f * w};
+    }
+    Vec3 rHandTarget = viewToSkelPos(pose.rightArm.pos + vmUserOff + bigHandNormR);
+    Vec3 lHandTarget = viewToSkelPos(pose.leftArm.pos  + vmUserOff + bigHandNormL);
 
     // Anatomical shoulder-shell clamp for melee targets: prevents steep camera pitch or small character
     // scales from collapsing hands inside the shoulder (<36% armLen) or locking elbows straight (>94% armLen)!
@@ -1580,8 +1663,8 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
         Vec3 rSh = ogre.OldNodeGetDerivedPosition(bones_.rUpperArm);
         Vec3 rEl = ogre.OldNodeGetDerivedPosition(bones_.rForearm);
         Vec3 rHn = ogre.OldNodeGetDerivedPosition(bones_.rHand);
-        LogInfo("[RIG] REAL 2-Bone IK! mode=%s ikBlend=%.2f yaw=%.2f scale=%.2f usedSN=%d snPos=(%.1f,%.1f,%.1f) root=(%.1f,%.1f,%.1f)",
-                usingFpView ? "1P" : "3P", ikBlend, cam.GetYaw(), charScale, usedScenePos ? 1 : 0,
+        LogInfo("[RIG] REAL 2-Bone IK! mode=%s ikBlend=%.2f yaw=%.2f scale=%.2f snYOff=%.2f hScale=%.2f bulk=%.2f hBulk=%.2f usedSN=%d snPos=(%.1f,%.1f,%.1f) root=(%.1f,%.1f,%.1f)",
+                usingFpView ? "1P" : "3P", ikBlend, cam.GetYaw(), charScale, sceneNodeYOffset_, heightScale, bodyBulk, handBulk, usedScenePos ? 1 : 0,
                 spDbg.x, spDbg.y, spDbg.z, rootPos.x, rootPos.y, rootPos.z);
         LogInfo("[RIG]   RShoulder=(%.2f,%.2f,%.2f) RElbow=(%.2f,%.2f,%.2f) RHand=(%.2f,%.2f,%.2f) Target=(%.2f,%.2f,%.2f) armed=%d",
                 rSh.x, rSh.y, rSh.z, rEl.x, rEl.y, rEl.z, rHn.x, rHn.y, rHn.z,

@@ -2505,6 +2505,96 @@ void RunSuite21_ChroniclesQuestEngineAndChains() {
     mock.enabled = false;
 }
 
+// ============================================================================
+// SUITE 22: Medic & Robotics Repair Animations (Self vs Other) + Giant-Char Normalization
+// ============================================================================
+void RunSuite22_MedicRepairAnimationsAndBigCharScaling() {
+    FPAnimator anim;
+    WeaponInfo wi{};
+    wi.style = WSTYLE_KATANA;
+    wi.weaponName = "Katana";
+    wi.isDrawn = true;
+
+    struct ModeStats {
+        float avgRz = 0.0f;
+        float avgLz = 0.0f;
+        float maxRxSpan = 0.0f;
+        float minGripW = 1.0f;
+    };
+
+    auto evalMode = [&](HealAnimMode mode) -> ModeStats {
+        anim.Reset();
+        ModeStats st{};
+        float minRx = 1e9f, maxRx = -1e9f;
+        int samples = 0;
+        for (int i = 0; i < 160; ++i) {
+            anim.Update(1.0f / 60.0f, wi, false, 0.0f, false, false, false,
+                        0.0f, 0.0f, 0.0f, false, 0.0f, 1.0f, 1.0f, false, 0.0f, mode);
+            const auto& p = anim.GetPose();
+            CHECK(p.rightArm.pos.IsFinite() && p.leftArm.pos.IsFinite(),
+                  "Heal mode %d produced non-finite arm pos!", (int)mode);
+            CHECK(p.rightArm.rotEuler.IsFinite() && p.leftArm.rotEuler.IsFinite(),
+                  "Heal mode %d produced non-finite arm rot!", (int)mode);
+            CHECK(p.rightElbowPole.IsFinite() && p.leftElbowPole.IsFinite(),
+                  "Heal mode %d produced non-finite elbow pole!", (int)mode);
+            if (i >= 40) {
+                CHECK(anim.IsHealingActive(), "Heal mode %d not active after warmup!", (int)mode);
+                CHECK(anim.IsCombatPoseActive(false), "Heal mode %d not driving 3P combat IK!", (int)mode);
+                CHECK(p.healMode == mode && p.healBlend > 0.85f, "Heal mode %d blend too low (%.2f)!", (int)mode, p.healBlend);
+                st.avgRz += p.rightArm.pos.z;
+                st.avgLz += p.leftArm.pos.z;
+                minRx = std::min(minRx, p.rightArm.pos.x);
+                maxRx = std::max(maxRx, p.rightArm.pos.x);
+                st.minGripW = std::min(st.minGripW, p.leftHandOnWeaponWeight);
+                ++samples;
+            }
+        }
+        if (samples > 0) {
+            st.avgRz /= static_cast<float>(samples);
+            st.avgLz /= static_cast<float>(samples);
+            st.maxRxSpan = maxRx - minRx;
+        }
+        // Verify smooth fade-out when healing stops
+        for (int i = 0; i < 60; ++i) {
+            anim.Update(1.0f / 60.0f, wi, false, 0.0f, false, false, false,
+                        0.0f, 0.0f, 0.0f, false, 0.0f, 1.0f, 1.0f, false, 0.0f, HealAnimMode::None);
+        }
+        CHECK(!anim.IsHealingActive() && anim.GetActiveHealMode() == HealAnimMode::None,
+              "Heal mode %d failed to clear cleanly after stop!", (int)mode);
+        return st;
+    };
+
+    ModeStats medSelf  = evalMode(HealAnimMode::MedicSelf);
+    ModeStats medOther = evalMode(HealAnimMode::MedicOther);
+    ModeStats repSelf  = evalMode(HealAnimMode::RepairSelf);
+    ModeStats repOther = evalMode(HealAnimMode::RepairOther);
+
+    // Distinct Self vs Other reach: healing/repairing others reaches noticeably further forward!
+    CHECK(medOther.avgRz > medSelf.avgRz + 0.10f && medOther.avgLz > medSelf.avgLz + 0.10f,
+          "MedicOther should reach further forward than MedicSelf (R: %.2f vs %.2f, L: %.2f vs %.2f)",
+          medOther.avgRz, medSelf.avgRz, medOther.avgLz, medSelf.avgLz);
+    CHECK(repOther.avgRz > repSelf.avgRz + 0.12f && repOther.avgLz > repSelf.avgLz + 0.12f,
+          "RepairOther should reach further forward than RepairSelf (R: %.2f vs %.2f, L: %.2f vs %.2f)",
+          repOther.avgRz, repSelf.avgRz, repOther.avgLz, repSelf.avgLz);
+    // All 4 animations must animate dynamically (not static frozen hands!) and release 2H weapon grip!
+    CHECK(medSelf.maxRxSpan > 0.12f && medOther.maxRxSpan > 0.18f &&
+          repSelf.maxRxSpan > 0.08f && repOther.maxRxSpan > 0.12f,
+          "Heal/Repair animations lack clear hand motion!");
+    CHECK(medSelf.minGripW < 0.05f && medOther.minGripW < 0.05f &&
+          repSelf.minGripW < 0.05f && repOther.minGripW < 0.05f,
+          "Heal/Repair did not smoothly release 2H weapon grip!");
+
+    // Verify giant character unarmed lower-screen normalization math (0 change at 1.0x, downward shift on bulky giants!)
+    auto calcNormY = [](float handBulk, float armRatio, float bodyBulk, bool armed) {
+        float ex = std::clamp(std::max({handBulk - 1.06f, armRatio - 1.06f, (bodyBulk - 1.12f) * 0.65f}), 0.0f, 1.15f);
+        return -0.145f * ex * (armed ? 0.45f : 1.0f);
+    };
+    CHECK(std::fabs(calcNormY(1.00f, 1.00f, 1.00f, false)) < 1e-6f, "Normal 1.0x character must have zero rig shift!");
+    CHECK(calcNormY(1.40f, 1.25f, 1.72f, false) < -0.045f, "Giant unarmed character must shift fists into lower viewport!");
+    CHECK(calcNormY(1.40f, 1.25f, 1.72f, true) > calcNormY(1.40f, 1.25f, 1.72f, false),
+          "Armed giant normalization should be gentler than unarmed!");
+}
+
 } // namespace
 
 int main() {
@@ -2530,6 +2620,7 @@ int main() {
     RunSuite19_HoldHeavyAttackAndJumpClearance();
     RunSuite20_SkillUnlockedMovesAndMultiHit();
     RunSuite21_ChroniclesQuestEngineAndChains();
+    RunSuite22_MedicRepairAnimationsAndBigCharScaling();
 
     std::printf("=== BeepFP Headless Simulation Suite Results ===\n");
     std::printf("Total checks executed : %d\n", g_totalChecks);

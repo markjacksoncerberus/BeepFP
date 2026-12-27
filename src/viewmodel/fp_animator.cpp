@@ -405,6 +405,9 @@ void FPAnimator::Reset() {
     reloadBlend_ = 0.0f;
     reloadFrac_ = 0.0f;
     reloadBoltImpulseFired_ = false;
+    healBlend_ = 0.0f;
+    healPhase_ = 0.0f;
+    activeHealMode_ = HealAnimMode::None;
     airBlend_ = 0.0f;
     hasPrevR_ = false;
     smoothMouseDx_ = 0.0f;
@@ -451,7 +454,8 @@ void FPAnimator::Update(
     float adsSpeedMult,
     float swayMult,
     bool enclosedScopeActive,
-    float heavyChargeFrac)
+    float heavyChargeFrac,
+    HealAnimMode healMode)
 {
     if (!std::isfinite(dt) || dt <= 0.0f) return;
     dt = std::clamp(dt, 0.0005f, 0.045f);
@@ -532,6 +536,27 @@ void FPAnimator::Update(
     float targetHeavyCharge = (!isCrossbow && !effectiveBlock && action_ == FPAnimAction::Idle) ? heavyChargeFrac : 0.0f;
     heavyChargeBlend_ += (targetHeavyCharge - heavyChargeBlend_) * std::clamp(dt * 16.0f, 0.0f, 1.0f);
     if (targetHeavyCharge <= 0.001f && heavyChargeBlend_ < 0.004f) heavyChargeBlend_ = 0.0f;
+
+    // Smooth Medic / Robotics Repair Kit animation blend (yields instantly to attacks, blocks, reloads, or jumping!)
+    bool wantHealAnim = (healMode != HealAnimMode::None) &&
+                        (action_ == FPAnimAction::Idle) &&
+                        !effectiveBlock && !wantReloadAnim && !isAirborne &&
+                        (heavyChargeBlend_ < 0.05f);
+    if (wantHealAnim) {
+        if (activeHealMode_ != healMode) {
+            activeHealMode_ = healMode;
+            if (healBlend_ < 0.05f) healPhase_ = 0.0f;
+        }
+        float cycleSec = (healMode == HealAnimMode::RepairSelf || healMode == HealAnimMode::RepairOther) ? 2.20f : 2.05f;
+        healPhase_ = std::fmod(healPhase_ + dt / cycleSec, 1.0f);
+    }
+    float healRate = wantHealAnim ? 10.5f : 12.0f;
+    healBlend_ += ((wantHealAnim ? 1.0f : 0.0f) - healBlend_) * std::clamp(dt * healRate, 0.0f, 1.0f);
+    if (!wantHealAnim && healBlend_ < 0.005f) {
+        healBlend_ = 0.0f;
+        activeHealMode_ = HealAnimMode::None;
+    }
+
     airBlend_    += ((isAirborne ? 1.0f : 0.0f) - airBlend_) * std::clamp(dt * 9.0f, 0.0f, 1.0f);
 
     // Figure-8 Lissajous human gait + subtle footstep heel-strike impulse
@@ -847,6 +872,177 @@ void FPAnimator::Update(
         useSprintGrip = choreo.useSprintGrip;
     }
 
+    // ---- DEDICATED MEDIC & ROBOTICS REPAIR KIT ANIMATIONS (SEPARATE SELF vs OTHER!) ----
+    if (healBlend_ > 0.005f && activeHealMode_ != HealAnimMode::None) {
+        const float p = std::clamp(healPhase_, 0.0f, 1.0f);
+        const float hb = SmootherStep(0.0f, 1.0f, healBlend_);
+
+        Vec3 hRPos = rPos, hRRot = rRot, hLPos = lPos, hLRot = lRot;
+        Vec3 hRPole{0.78f, -0.72f, -0.26f};
+        Vec3 hLPole{-0.78f, -0.74f, -0.26f};
+        Vec3 hTorso{0.12f, 0.0f, 0.0f};
+        float hRClavE = 0.02f, hRClavP = 0.14f, hLClavE = 0.02f, hLClavP = 0.16f;
+
+        switch (activeHealMode_) {
+            case HealAnimMode::MedicSelf: {
+                // Left forearm raised steadily across lower-left chest while right hand wraps
+                // two circular bandage passes around the forearm, pulls taut, and smooths flat!
+                float breath = std::sin(p * 2.0f * PI) * 0.008f;
+                float tugPull = (p >= 0.66f && p < 0.84f) ? std::sin(((p - 0.66f) / 0.18f) * PI) : 0.0f;
+                hLPos  = {-0.14f + 0.015f * tugPull, -0.34f + breath, 0.44f};
+                hLRot  = {0.26f, 0.72f, -0.60f};
+                hLPole = {-0.76f, -0.78f, -0.30f};
+
+                if (p < 0.66f) {
+                    float t = p / 0.66f;
+                    float ang = t * 4.0f * PI; // 2 clean circular gauze wraps around left forearm
+                    float slideX = -0.02f - 0.08f * t;
+                    hRPos  = {slideX + 0.022f * std::sin(ang * 0.5f),
+                              -0.30f + 0.068f * std::sin(ang),
+                               0.48f + 0.062f * std::cos(ang)};
+                    hRRot  = {0.40f + 0.28f * std::cos(ang),
+                             -0.56f - 0.14f * std::sin(ang),
+                              0.32f + 0.24f * std::sin(ang)};
+                } else if (p < 0.84f) {
+                    // Pull bandage roll outward-right to cinch dressing snug
+                    float s = SmootherStep(0.66f, 0.75f, p) * (1.0f - SmootherStep(0.76f, 0.84f, p));
+                    hRPos  = LerpV({-0.08f, -0.30f, 0.52f}, {0.14f, -0.26f, 0.49f}, s);
+                    hRRot  = LerpV({0.42f, -0.56f, 0.34f}, {0.28f, -0.34f, 0.48f}, s);
+                } else {
+                    // Smooth & pat dressing securely onto the forearm
+                    float t = (p - 0.84f) / 0.16f;
+                    float pat = std::sin(t * 2.0f * PI) * 0.018f;
+                    hRPos  = {-0.07f + 0.03f * t, -0.31f + pat, 0.48f - 0.015f * std::fabs(pat)};
+                    hRRot  = {0.24f, -0.52f, 0.18f};
+                }
+                hRPole  = {0.78f, -0.74f, -0.28f};
+                hTorso  = {0.13f, 0.06f + 0.03f * tugPull, -0.02f};
+                hRClavP = 0.14f;
+                hLClavP = 0.18f;
+                break;
+            }
+            case HealAnimMode::MedicOther: {
+                // Treating an ally/patient: both hands reach forward & slightly downward,
+                // left hand anchoring the bandage pad while right hand performs broad figure-8
+                // wrapping passes followed by twin firm bleed-stopping compressions!
+                float sway = std::sin(p * 2.0f * PI);
+                float compress = (p >= 0.64f) ? std::pow(std::sin(((p - 0.64f) / 0.36f) * 2.0f * PI), 2.0f) : 0.0f;
+                hLPos  = {-0.18f + 0.018f * sway, -0.33f - 0.022f * compress, 0.60f + 0.016f * compress};
+                hLRot  = {0.22f, 0.34f, -0.24f};
+                hLPole = {-0.78f, -0.70f, -0.16f};
+
+                if (p < 0.64f) {
+                    float t = p / 0.64f;
+                    float a = t * 2.0f * PI;
+                    hRPos  = {0.06f + 0.135f * std::sin(a),
+                             -0.27f + 0.058f * std::sin(2.0f * a),
+                              0.64f + 0.048f * std::cos(a)};
+                    hRRot  = {0.32f - 0.16f * std::cos(a),
+                             -0.34f + 0.22f * std::sin(a),
+                              0.20f + 0.14f * std::cos(a)};
+                } else {
+                    // Twin firm pressure compressions on the wound
+                    hRPos  = {0.03f, -0.29f - 0.055f * compress, 0.64f + 0.025f * compress};
+                    hRRot  = {0.18f + 0.14f * compress, -0.30f, 0.14f};
+                }
+                hRPole  = {0.78f, -0.68f, -0.16f};
+                hTorso  = {0.18f + 0.03f * compress, 0.05f * sway, 0.0f};
+                hRClavP = 0.22f;
+                hLClavP = 0.20f;
+                break;
+            }
+            case HealAnimMode::RepairSelf: {
+                // Skeleton self-repair: left robotic forearm angled in front of chest exposing
+                // the servo joint while right hand performs 3 crisp ratchet torque turns, a
+                // fine micro-vibrating arc-weld pass along the casing, and a firm plate snap-seat!
+                float inspectTilt = 0.05f * std::sin(p * 2.0f * PI);
+                hLPos  = {-0.15f, -0.30f, 0.45f};
+                hLRot  = {0.24f, 0.78f, -0.50f + inspectTilt};
+                hLPole = {-0.74f, -0.76f, -0.28f};
+
+                if (p < 0.42f) {
+                    // 3 crisp mechanical ratchet turns on forearm servo bolt
+                    float sub = std::fmod((p / 0.42f) * 3.0f, 1.0f);
+                    float crank = (sub < 0.45f)
+                        ? SmootherStep(0.0f, 0.45f, sub)
+                        : (1.0f - SmootherStep(0.45f, 1.0f, sub));
+                    hRPos  = {-0.02f + 0.035f * crank, -0.28f - 0.030f * crank, 0.48f};
+                    hRRot  = {0.32f, -0.54f, 0.16f + 0.44f * crank};
+                } else if (p < 0.78f) {
+                    // Steady precision arc-weld / calibration pass along forearm seam
+                    float t = (p - 0.42f) / 0.36f;
+                    float vib = std::sin(p * 115.0f) * 0.0045f;
+                    hRPos  = {-0.02f - 0.105f * t + vib, -0.27f - 0.028f * t + vib, 0.49f};
+                    hRRot  = {0.44f, -0.60f, 0.28f + vib * 4.0f};
+                } else {
+                    // Pull back briefly then press-seat the chassis plate firmly
+                    float t = (p - 0.78f) / 0.22f;
+                    float tap = std::sin(t * PI);
+                    hRPos  = {-0.06f + 0.08f * (1.0f - tap), -0.26f - 0.035f * tap, 0.47f + 0.02f * tap};
+                    hRRot  = {0.26f, -0.52f, 0.16f};
+                }
+                hRPole  = {0.80f, -0.72f, -0.26f};
+                hTorso  = {0.11f, 0.08f, -0.02f};
+                hRClavP = 0.15f;
+                hLClavP = 0.18f;
+                break;
+            }
+            case HealAnimMode::RepairOther: {
+                // Repairing an ally's Skeleton chassis: left hand braces the frame forward while
+                // right hand alternates heavy mechanical wrench torque turns on the upper joint
+                // and a steady lower-servo arc-welding sweep!
+                float sway = std::sin(p * 2.0f * PI);
+                hLPos  = {-0.20f, -0.29f + 0.010f * sway, 0.62f};
+                hLRot  = {0.18f, 0.38f, -0.22f};
+                hLPole = {-0.78f, -0.68f, -0.14f};
+
+                if (p < 0.48f) {
+                    // 3 heavy mechanical wrench torque pulls on upper joint
+                    float sub = std::fmod((p / 0.48f) * 3.0f, 1.0f);
+                    float torque = (sub < 0.42f)
+                        ? SmootherStep(0.0f, 0.42f, sub)
+                        : (1.0f - SmootherStep(0.42f, 1.0f, sub));
+                    hRPos  = {0.11f + 0.045f * torque, -0.22f - 0.055f * torque, 0.67f};
+                    hRRot  = {0.26f + 0.14f * torque, -0.32f, -0.08f + 0.52f * torque};
+                } else if (p < 0.84f) {
+                    // Precision lower-chassis welding sweep with subtle torch micro-oscillation
+                    float t = (p - 0.48f) / 0.36f;
+                    float vib = std::sin(p * 120.0f) * 0.005f;
+                    hRPos  = {0.06f - 0.12f * t + vib, -0.34f + 0.015f * std::sin(t * PI) + vib, 0.68f};
+                    hRRot  = {0.38f, -0.40f + 0.14f * t, 0.22f};
+                } else {
+                    // Smooth return hover before next repair pass
+                    float t = SmootherStep(0.84f, 1.0f, p);
+                    hRPos  = LerpV({-0.06f, -0.34f, 0.68f}, {0.11f, -0.22f, 0.67f}, t);
+                    hRRot  = LerpV({0.38f, -0.26f, 0.22f}, {0.26f, -0.32f, -0.08f}, t);
+                }
+                hRPole  = {0.80f, -0.66f, -0.14f};
+                hTorso  = {0.16f, -0.03f + 0.05f * sway, 0.0f};
+                hRClavP = 0.24f;
+                hLClavP = 0.20f;
+                break;
+            }
+            case HealAnimMode::None:
+            default:
+                break;
+        }
+
+        rPos = LerpV(rPos, hRPos, hb);
+        rRot = LerpV(rRot, hRRot, hb);
+        lPos = LerpV(lPos, hLPos, hb);
+        lRot = LerpV(lRot, hLRot, hb);
+        targetRPole = LerpV(targetRPole, hRPole, hb);
+        targetLPole = LerpV(targetLPole, hLPole, hb);
+        targetTorso = LerpV(targetTorso, hTorso, hb);
+        targetRClavE = targetRClavE + (hRClavE - targetRClavE) * hb;
+        targetRClavP = targetRClavP + (hRClavP - targetRClavP) * hb;
+        targetLClavE = targetLClavE + (hLClavE - targetLClavE) * hb;
+        targetLClavP = targetLClavP + (hLClavP - targetLClavP) * hb;
+        desiredLeftWeaponWeight *= (1.0f - hb);
+        useGuardGrip = false;
+        useSprintGrip = false;
+    }
+
     // Smooth 3D hand-to-weapon grip coupling & Polearm shaft slide (prevents instant snap/pop!)
     float gripAlpha = 1.0f - std::exp(-dt * 24.0f);
     smoothLeftWeaponWeight_ += (desiredLeftWeaponWeight - smoothLeftWeaponWeight_) * gripAlpha;
@@ -929,6 +1125,8 @@ void FPAnimator::Update(
     pose_.jumpSlamTuck = jumpSlamTuck;
     pose_.isBlocking = isBlocking;
     pose_.parryFlash = isParryWindow || (glowPulse_ > 0.2f);
+    pose_.healMode = activeHealMode_;
+    pose_.healBlend = healBlend_;
     pose_.bloodStain = bloodStain_;
     pose_.glowPulse = std::max(glowPulse_, isParryWindow ? 0.55f : 0.0f);
     int hitPhase = 0;

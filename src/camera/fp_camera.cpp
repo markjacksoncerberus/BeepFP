@@ -70,23 +70,32 @@ void FirstPersonCamera::SetTrueHeadWorldPos(const Vec3& pos) {
             ? GetWasdMovement().GetAirbornePos()
             : GetKenshi().GetCharacterPosition(ch);
         Vec3 off = pos - baseRoot;
-        float maxRangeSq = isDowned ? 1600.0f : 900.0f;
+        float maxRangeSq = isDowned ? 2500.0f : 1600.0f;
         if (off.LengthSq() > maxRangeSq) {
             trueHeadValid_ = false; // Invalidate stale pre-teleport head pos immediately!
             return;
         }
         // Record standing/running vertical head height AND forward spine lean along character facing
-        // so jumping never snaps the camera backward into the forward-leaning upper chest!
-        if (!isDowned && !isStumb && !GetWasdMovement().IsAirborne() && off.y >= 12.0f && off.y <= 24.0f) {
+        // (supports short Hivers up through max-height/long-leg giants up to ~52u!)
+        if (!isDowned && !isStumb && !GetWasdMovement().IsAirborne() && off.y >= 10.0f && off.y <= 52.0f) {
             lastHeadOffset_ = {0.0f, off.y, 0.0f};
             float fwdLean = off.Dot(GetFlatForward());
             if (std::isfinite(fwdLean)) {
-                lastHeadLocalFwd_ = std::clamp(fwdLean, 0.20f, 3.20f);
+                lastHeadLocalFwd_ = std::clamp(fwdLean, -0.50f, 5.50f);
             }
         }
     }
     trueHeadPos_ = pos;
     trueHeadValid_ = true;
+}
+
+void FirstPersonCamera::SetCharacterProportions(float heightScale, float bodyBulk) {
+    if (std::isfinite(heightScale)) {
+        charHeightScale_ = std::clamp(heightScale, 0.70f, 2.25f);
+    }
+    if (std::isfinite(bodyBulk)) {
+        charBodyBulk_ = std::clamp(bodyBulk, 0.80f, 2.25f);
+    }
 }
 
 void FirstPersonCamera::SetEnabled(bool enabled) {
@@ -213,6 +222,8 @@ void FirstPersonCamera::ResetOnWorldUnload() {
     eyeValid_ = false;
     lastHeadOffset_ = {0.0f, 17.1f, 0.0f};
     lastHeadLocalFwd_ = 0.85f;
+    charHeightScale_ = 1.0f;
+    charBodyBulk_ = 1.0f;
     airCamClearance_ = 0.0f;
     prevThirdPerson_ = false;
     prevTargetThirdPerson_ = false;
@@ -335,6 +346,8 @@ void FirstPersonCamera::UpdateInput(float dt) {
         eyeValid_ = false;
         lastHeadOffset_ = {0.0f, 17.1f, 0.0f};
         lastHeadLocalFwd_ = 0.85f;
+        charHeightScale_ = 1.0f;
+        charBodyBulk_ = 1.0f;
         airCamClearance_ = 0.0f;
         stumbleRoll_ = 0.0f;
         stumblePitchKick_ = 0.0f;
@@ -575,8 +588,15 @@ void FirstPersonCamera::ApplyToCamera(void* cameraClass) {
     Vec3 headBase{};
     Vec3 desiredEye{};
     Vec3 flatF = GetFlatForward();
-    float airExtraFwd = 1.15f * airCamClearance_;
-    float airExtraUp  = 0.80f * airCamClearance_;
+    // Scale eye clearance organically with character height & torso bulk (1.0x unchanged on normal humans;
+    // clears tall skulls and broad/bulky pectoral chests cleanly on giant/max-slider characters!)
+    float hScale = std::clamp(charHeightScale_, 0.80f, 1.90f);
+    float bBulk  = std::clamp(charBodyBulk_, 0.85f, 2.15f);
+    float effEyeUp  = cfg.eyeUpOffset * std::clamp(1.0f + (hScale - 1.0f) * 0.45f, 0.88f, 1.45f);
+    float effEyeFwd = cfg.eyeForward  * std::clamp(1.0f + (bBulk  - 1.0f) * 0.80f, 0.90f, 1.85f)
+                    + std::max(0.0f, bBulk - 1.12f) * 0.90f;
+    float airExtraFwd = (1.15f + std::max(0.0f, bBulk - 1.0f) * 0.65f) * airCamClearance_;
+    float airExtraUp  = (0.80f + std::max(0.0f, hScale - 1.0f) * 0.50f) * airCamClearance_;
     if (isDowned || isRestrained) {
         Vec3 liveHead{};
         if (kenshi.GetBoneWorldPosition(ch, "Bip01 Head", liveHead) &&
@@ -588,22 +608,22 @@ void FirstPersonCamera::ApplyToCamera(void* cameraClass) {
             headBase = rootPos + Vec3{0.0f, isDowned ? 2.2f : 11.0f, 0.0f};
         }
         // Keep clean eye clearance whether lying on ground, in a bed/cage, or slung over a kidnapper's shoulder!
-        float upClear = isDowned ? 0.95f : (rpg.inBed ? 1.15f : cfg.eyeUpOffset);
-        float fwdPush = isDowned ? 0.35f : cfg.eyeForward;
+        float upClear = isDowned ? 0.95f : (rpg.inBed ? 1.15f : effEyeUp);
+        float fwdPush = isDowned ? 0.35f : effEyeFwd;
         desiredEye = headBase + Vec3{0.0f, upClear, 0.0f} + camFwd_ * fwdPush;
     } else if (isAirborneNow) {
         headBase = GetWasdMovement().GetAirbornePos()
                  + flatF * (lastHeadLocalFwd_ + airExtraFwd)
                  + Vec3{0.0f, lastHeadOffset_.y + airExtraUp, 0.0f};
-        desiredEye = headBase + Vec3{0.0f, cfg.eyeUpOffset, 0.0f} + camFwd_ * cfg.eyeForward;
-    } else if (trueHeadValid_ && (trueHeadPos_ - rootPos).LengthSq() < 900.0f) {
+        desiredEye = headBase + Vec3{0.0f, effEyeUp, 0.0f} + camFwd_ * effEyeFwd;
+    } else if (trueHeadValid_ && (trueHeadPos_ - rootPos).LengthSq() < 1600.0f) {
         headBase = trueHeadPos_ + flatF * airExtraFwd + Vec3{0.0f, airExtraUp, 0.0f};
-        desiredEye = headBase + Vec3{0.0f, cfg.eyeUpOffset, 0.0f} + camFwd_ * cfg.eyeForward;
+        desiredEye = headBase + Vec3{0.0f, effEyeUp, 0.0f} + camFwd_ * effEyeFwd;
     } else if (!cfg.fpViewmodelEnabled && kenshi.GetBoneWorldPosition(ch, "Bip01 Head", headBase)) {
-        desiredEye = headBase + Vec3{0.0f, cfg.eyeUpOffset, 0.0f} + camFwd_ * cfg.eyeForward;
+        desiredEye = headBase + Vec3{0.0f, effEyeUp, 0.0f} + camFwd_ * effEyeFwd;
     } else {
         headBase = rootPos + flatF * (lastHeadLocalFwd_ + airExtraFwd) + Vec3{0.0f, lastHeadOffset_.y + airExtraUp, 0.0f};
-        desiredEye = headBase + Vec3{0.0f, cfg.eyeUpOffset, 0.0f} + camFwd_ * cfg.eyeForward;
+        desiredEye = headBase + Vec3{0.0f, effEyeUp, 0.0f} + camFwd_ * effEyeFwd;
     }
 
     if (!eyeValid_ || GetWasdMovement().IsAirborne() || (desiredEye - pivotPos_).LengthSq() > 400.0f) {

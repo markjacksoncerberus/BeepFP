@@ -32,8 +32,9 @@ public:
     void ApplyToCamera(void* cameraClass);
 
     // Called by FPViewmodel right after Ogre updates animations, BEFORE bones are collapsed,
-    // so we always capture the true un-collapsed animated head bone world position!
+    // so we always capture the true un-collapsed animated head bone world position & live proportions!
     void SetTrueHeadWorldPos(const Vec3& pos);
+    void SetCharacterProportions(float heightScale, float bodyBulk);
 
     // Visceral camera recoil when player takes an unblocked hit or stumbles
     void TriggerStumbleJolt(float strength = 1.0f);
@@ -101,6 +102,8 @@ private:
     Vec3  trueHeadPos_{};
     Vec3  lastHeadOffset_{0.0f, 17.1f, 0.0f};
     float lastHeadLocalFwd_ = 0.85f;
+    float charHeightScale_ = 1.0f;
+    float charBodyBulk_ = 1.0f;
     float airCamClearance_ = 0.0f;
     bool  trueHeadValid_ = false;
     float stumbleRoll_ = 0.0f;

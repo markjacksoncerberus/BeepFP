@@ -107,6 +107,7 @@ private:
     Vec3  savedPelvisBasePos_{};
     bool  pelvisBaseValid_ = false;
     float airChestTuckBlend_ = 0.0f;
+    float sceneNodeYOffset_ = 0.0f;
     int64_t lastQpc_ = 0;
     uint64_t frameTick_ = 0;
     uint64_t lastIkTick_ = 0;

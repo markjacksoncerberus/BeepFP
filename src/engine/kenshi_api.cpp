@@ -1943,4 +1943,43 @@ void KenshiAPI::PlayQuestChime(bool major) const {
     akPostEvent(major ? "Notify_Research" : "Item_Lift", 0x6Eu, 0, nullptr, nullptr, 0, nullptr, 0);
 }
 
+void KenshiAPI::NotifyPlayerFirstAid(void* healer, void* patient, int medicStat) {
+    if (!IsValidPtr(healer) || !IsValidPtr(patient)) return;
+    void* player = GetControlledCharacter();
+    if (!IsValidPtr(player) || healer != player) return;
+
+    const bool isSelf     = (patient == healer);
+    const bool isRobotics = (medicStat == 6 /* STAT_ROBOTICS */);
+    HealAnimMode mode = HealAnimMode::None;
+    if (isRobotics) {
+        mode = isSelf ? HealAnimMode::RepairSelf : HealAnimMode::RepairOther;
+    } else {
+        mode = isSelf ? HealAnimMode::MedicSelf : HealAnimMode::MedicOther;
+    }
+    playerHealChar_ = player;
+    playerHealHoldTimer_ = 0.32f;
+    playerHealMode_.store(mode, std::memory_order_release);
+}
+
+void KenshiAPI::TickPlayerHealState(float dt) {
+    if (!std::isfinite(dt) || dt < 0.0f) return;
+    void* player = GetControlledCharacter();
+    if (!IsValidPtr(player) || player != playerHealChar_) {
+        ResetPlayerHealState();
+        return;
+    }
+    if (playerHealHoldTimer_ > 0.0f) {
+        playerHealHoldTimer_ = std::max(0.0f, playerHealHoldTimer_ - std::min(dt, 0.1f));
+        if (playerHealHoldTimer_ <= 0.0f) {
+            playerHealMode_.store(HealAnimMode::None, std::memory_order_release);
+        }
+    }
+}
+
+void KenshiAPI::ResetPlayerHealState() {
+    playerHealHoldTimer_ = 0.0f;
+    playerHealChar_ = nullptr;
+    playerHealMode_.store(HealAnimMode::None, std::memory_order_release);
+}
+
 } // namespace bfp

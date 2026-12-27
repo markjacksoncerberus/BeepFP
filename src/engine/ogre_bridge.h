@@ -16,6 +16,7 @@ struct OgreBridge {
     void NodeSetScale(void* node, const Vec3& s) const;
     Vec3 NodeGetDerivedPosition(void* node) const;
     Quat NodeGetDerivedOrientation(void* node) const;
+    Vec3 NodeGetDerivedScale(void* node) const;
     void NodeGetFullTransformUpdated(void* node) const;
 
     // Camera / Frustum (live screen-accurate vectors!)
@@ -52,6 +53,7 @@ struct OgreBridge {
     void     OldNodeSetOrientation(void* oldNode, const Quat& q) const;
     Vec3     OldNodeGetDerivedPosition(void* oldNode) const;
     Quat     OldNodeGetDerivedOrientation(void* oldNode) const;
+    Vec3     OldNodeGetDerivedScale(void* oldNode) const;
     void     OldNodeRotateQuat(void* oldNode, const Quat& q, int transformSpace) const;
     void     OldNodeNeedUpdate(void* oldNode, bool forceParentUpdate = true) const;
     void     OldNodeResetToInitial(void* oldNode) const;

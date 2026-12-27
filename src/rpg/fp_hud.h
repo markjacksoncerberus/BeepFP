@@ -86,6 +86,7 @@ struct HudSnapshot {
 
     // RPG states (Cage, Bed, Kidnapped/Carried, Slave, Shackled, Turret, Jobs)
     CharRpgState rpgState{};
+    HealAnimMode activeHealMode = HealAnimMode::None;
 
     // Player squad (up to 16 members)
     std::vector<HudSquadMember> squad;
