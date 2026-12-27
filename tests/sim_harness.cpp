@@ -2584,15 +2584,16 @@ void RunSuite22_MedicRepairAnimationsAndBigCharScaling() {
           repSelf.minGripW < 0.05f && repOther.minGripW < 0.05f,
           "Heal/Repair did not smoothly release 2H weapon grip!");
 
-    // Verify giant character unarmed lower-screen normalization math (0 change at 1.0x, downward shift on bulky giants!)
+    // Verify giant character unarmed lower-screen normalization math (0 change at 1.0x or when armed!)
     auto calcNormY = [](float handBulk, float armRatio, float bodyBulk, bool armed) {
+        if (armed) return 0.0f;
         float ex = std::clamp(std::max({handBulk - 1.06f, armRatio - 1.06f, (bodyBulk - 1.12f) * 0.65f}), 0.0f, 1.15f);
-        return -0.145f * ex * (armed ? 0.45f : 1.0f);
+        return -0.145f * ex;
     };
     CHECK(std::fabs(calcNormY(1.00f, 1.00f, 1.00f, false)) < 1e-6f, "Normal 1.0x character must have zero rig shift!");
     CHECK(calcNormY(1.40f, 1.25f, 1.72f, false) < -0.045f, "Giant unarmed character must shift fists into lower viewport!");
-    CHECK(calcNormY(1.40f, 1.25f, 1.72f, true) > calcNormY(1.40f, 1.25f, 1.72f, false),
-          "Armed giant normalization should be gentler than unarmed!");
+    CHECK(std::fabs(calcNormY(1.40f, 1.25f, 1.72f, true)) < 1e-6f,
+          "Armed giant must preserve exact weapon grip framing with zero big-hand shift!");
 }
 
 } // namespace

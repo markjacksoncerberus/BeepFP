@@ -538,6 +538,8 @@ private:
     std::string dlgPersonaId_;
     std::string dlgQuestId_;
     std::string dlgNodeId_;
+    void*       dlgSpeakerNpc_ = nullptr;
+    bool        dlgSpeakerSavedHold_ = false;
 
     // Pending actions from D3D11 overlay thread
     mutable std::mutex queueMutex_;

@@ -491,17 +491,6 @@ inline void EmitRichChain(
             o.effect.setFlag = s.id + "_resolved";
             n.options.push_back(std::move(o));
         }
-        // Option F: Quick Field Check-In / Confront Counterpart via Holo-Comm
-        {
-            DialogueOption o{};
-            o.text = "Patch me straight to " + s.otherName + "'s position (" + s.act1Title + ").";
-            o.tagLabel = "[CONFRONT TARGET]";
-            o.nextNodeId = otherRoot;
-            o.cond.reqFlag = s.id + "_started";
-            o.cond.forbidFlag = s.id + "_resolved";
-            o.hideIfFailed = true;
-            n.options.push_back(std::move(o));
-        }
         n.options.push_back(MakeVanillaOpt());
         n.options.push_back(MakeLeaveOpt());
         AddNode(q, std::move(n));
@@ -515,14 +504,7 @@ inline void EmitRichChain(
         n.speakerTitle = s.giverRole;
         n.speakerFaction = s.faction;
         n.bodyText = s.giverActiveReminder;
-        {
-            DialogueOption o{};
-            o.text = "Move out to confront " + s.otherName + " now.";
-            o.tagLabel = "[PROCEED]";
-            o.nextNodeId = otherRoot;
-            n.options.push_back(std::move(o));
-        }
-        n.options.push_back(MakeLeaveOpt("I'll handle this on my own terms."));
+        n.options.push_back(MakeLeaveOpt("I'll track down " + s.otherName + " and handle it."));
         AddNode(q, std::move(n));
     }
 

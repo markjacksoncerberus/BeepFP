@@ -1007,7 +1007,13 @@ void QuestUI::DrawOverheadMarkers(
     for (const auto& m : hudSnap.markers) {
         if (m.markerKind == NpcMarkerKind::None) continue;
         if (!m.worldPos.IsFinite()) continue;
-        if (m.distanceMeters > 180.0f) continue;
+        const float maxDist = m.isTrackedTarget
+            ? 28.0f
+            : (m.markerKind == NpcMarkerKind::QuestTurnIn ? 20.0f : 11.5f);
+        const float fadeStart = m.isTrackedTarget
+            ? 18.0f
+            : (m.markerKind == NpcMarkerKind::QuestTurnIn ? 13.0f : 7.0f);
+        if (m.distanceMeters > maxDist) continue;
 
         Vec3 anchor = m.worldPos + Vec3{0.0f, 23.0f, 0.0f};
         float sx = 0.0f, sy = 0.0f;
@@ -1015,9 +1021,9 @@ void QuestUI::DrawOverheadMarkers(
         if (sx < -90.0f || sx > sw + 90.0f || sy < -70.0f || sy > sh + 70.0f) continue;
 
         float distFade = 1.0f;
-        if (m.distanceMeters > 135.0f) {
-            distFade = std::clamp(1.0f - (m.distanceMeters - 135.0f) / 45.0f, 0.0f, 1.0f);
-            if (m.isTrackedTarget) distFade = std::max(distFade, 0.45f);
+        if (m.distanceMeters > fadeStart) {
+            distFade = std::clamp(1.0f - (m.distanceMeters - fadeStart) / std::max(1.0f, maxDist - fadeStart), 0.0f, 1.0f);
+            if (m.isTrackedTarget) distFade = std::max(distFade, 0.40f);
         }
         const int alpha = static_cast<int>(distFade * 245.0f);
         if (alpha <= 8) continue;

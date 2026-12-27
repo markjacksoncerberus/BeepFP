@@ -303,6 +303,8 @@ void FirstPersonViewmodel::ResetOnWorldUnload() {
     smoothLocalGripArch_ = MARCH_UNARMED;
     spineBaseValid_ = false;
     pelvisBaseValid_ = false;
+    pelvisTuckedThisFrame_ = false;
+    propInheritScaleDisabled_ = false;
     airChestTuckBlend_ = 0.0f;
     sceneNodeYOffset_ = 0.0f;
     lastQpc_ = 0;
@@ -326,6 +328,14 @@ void FirstPersonViewmodel::RestoreAll() {
         if (pelvisBaseValid_ && IsValidPtr(bones_.pelvis) && savedPelvisBasePos_.IsFinite()) {
             ogre.OldNodeSetPosition(bones_.pelvis, savedPelvisBasePos_);
             ogre.OldNodeNeedUpdate(bones_.pelvis, true);
+        }
+        if (propInheritScaleDisabled_) {
+            void* wp = IsValidPtr(bones_.prop2) ? bones_.prop2 : bones_.prop1;
+            if (IsValidPtr(wp)) {
+                ogre.OldNodeSetInheritScale(wp, true);
+                ogre.OldNodeSetScale(wp, {1.0f, 1.0f, 1.0f});
+                ogre.OldNodeNeedUpdate(wp, true);
+            }
         }
         if (spineBaseValid_) {
             if (IsValidPtr(bones_.spine1)) {
@@ -364,6 +374,8 @@ void FirstPersonViewmodel::RestoreAll() {
     smoothLocalGripArch_ = MARCH_UNARMED;
     spineBaseValid_ = false;
     pelvisBaseValid_ = false;
+    pelvisTuckedThisFrame_ = false;
+    propInheritScaleDisabled_ = false;
     airChestTuckBlend_ = 0.0f;
     sceneNodeYOffset_ = 0.0f;
     lastQpc_ = 0;
@@ -933,8 +945,9 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
 
     // 3a-ii. 1ST-PERSON LIVE CHEST-TO-CAMERA CLEARANCE GUARD (Bip01 Pelvis idempotent tuck!):
     //        Guarantees the upper chest, sternum, and collarbones NEVER float up into the 1P camera
-    //        during jumps, falls, sprints, or looking down! Because all clavicle & 2-Bone arm/weapon IK
-    //        runs immediately below relative to camera anchorSkel, hands & weapons stay 100% steady!
+    //        during jumps, falls, sprints, or on bulky characters — AND restored unconditionally in
+    //        OnPostGetBoneMatrices so the tuck NEVER leaks or stacks across frames!
+    pelvisTuckedThisFrame_ = false;
     if (IsValidPtr(bones_.pelvis)) {
         if (isNewTick || !pelvisBaseValid_) {
             savedPelvisBasePos_ = ogre.OldNodeGetPosition(bones_.pelvis);
@@ -952,12 +965,12 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
 
             float dropNeeded = 0.0f;
             float backNeeded = 0.0f;
-            // Scale clearance floor UP with live torso/shoulder bulk so giant boxy chests stay cleanly
-            // below & behind the 1P lens (1.0x standard humans remain unchanged!)
-            const float bulkTuck = std::max(1.0f, bodyBulk);
-            const float minNeckBelowEye   = (2.65f * bulkTuck + 0.90f * airChestTuckBlend_) * invScale;
-            const float minSpine2BelowEye = (3.65f * bulkTuck + 1.15f * airChestTuckBlend_) * invScale;
-            const float minChestBackDist  = (1.10f * bulkTuck + std::max(0.0f, bulkTuck - 1.0f) * 1.45f + 0.85f * airChestTuckBlend_) * invScale;
+            // Gentle, bounded bulk clearance (capped at 1.38x so giant shoulders NEVER drop out of
+            // arm/weapon grip reach while still keeping massive pecs cleanly behind the eye plane!)
+            const float bulkTuck = std::clamp(bodyBulk, 1.0f, 1.38f);
+            const float minNeckBelowEye   = (2.45f * bulkTuck + 0.90f * airChestTuckBlend_) * invScale;
+            const float minSpine2BelowEye = (3.45f * bulkTuck + 1.15f * airChestTuckBlend_) * invScale;
+            const float minChestBackDist  = (1.05f * bulkTuck + 0.85f * airChestTuckBlend_) * invScale;
 
             if (IsValidPtr(bones_.neck)) {
                 Vec3 neckP = ogre.OldNodeGetDerivedPosition(bones_.neck);
@@ -986,27 +999,26 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
                 }
             }
 
-            // Always apply a subtle extra downward/rearward clearance floor during airborne jumps
-            // (and gentle baseline rearward clearance on ultra-bulky chests so armor/pecs never fill the view!)
-            float baseBulkBack = std::max(0.0f, bulkTuck - 1.10f) * 1.25f * invScale;
-            float maxDrop = (4.8f + std::max(0.0f, bulkTuck - 1.0f) * 3.0f) * invScale;
-            float maxBack = (2.8f + std::max(0.0f, bulkTuck - 1.0f) * 2.5f) * invScale;
+            float maxDrop = (3.2f + 1.4f * airChestTuckBlend_) * invScale;
+            float maxBack = (2.6f + 0.8f * airChestTuckBlend_) * invScale;
             dropNeeded = std::clamp(std::max(dropNeeded, 1.35f * airChestTuckBlend_ * invScale), 0.0f, maxDrop);
-            backNeeded = std::clamp(std::max({backNeeded, baseBulkBack, 0.75f * airChestTuckBlend_ * invScale}), 0.0f, maxBack);
+            backNeeded = std::clamp(std::max(backNeeded, 0.75f * airChestTuckBlend_ * invScale), 0.0f, maxBack);
 
             if (dropNeeded > 0.01f || backNeeded > 0.01f) {
                 Vec3 tuckDelta = Vec3{0.0f, -dropNeeded, 0.0f} - flatFSkel * backNeeded;
                 ogre.OldNodeTranslate(bones_.pelvis, tuckDelta, TS_WORLD);
                 ogre.OldNodeNeedUpdate(bones_.pelvis, true);
                 ogre.SkeletonUpdateTransforms(skel);
+                pelvisTuckedThisFrame_ = true;
             }
         }
     }
 
     // Compute hand targets in skeleton space first so clavicles can organically assist extended reaches!
     // Crossbows use precision studio-calibrated iron-sight coords (zero melee vmHeight/vmForward offset!).
-    // For extra-large/bulky characters, preserve their authentically huge hand size while shifting resting/running
-    // fists slightly lower & wider so massive knuckles frame cleanly in the lower screen instead of center screen!
+    // For extra-large/bulky characters UNARMED, preserve their authentically huge hand size while shifting
+    // resting/running fists slightly lower & wider so massive knuckles frame in the lower third!
+    // When ARMED, keep exact calibrated weapon grip framing with zero big-hand distortion!
     Vec3 vmUserOff = isCrossbow
         ? Vec3{}
         : (usingFpView
@@ -1016,10 +1028,9 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
     float bigHandExcess = std::clamp(std::max({handBulk - 1.06f, armSizeRatio - 1.06f, (bodyBulk - 1.12f) * 0.65f}), 0.0f, 1.15f);
     Vec3 bigHandNormR{};
     Vec3 bigHandNormL{};
-    if (usingFpView && !isCrossbow && bigHandExcess > 0.005f) {
+    if (usingFpView && !isCrossbow && !armed && bigHandExcess > 0.005f) {
         float actionDamp = (GetFPAnimator().IsAnyAnimPlaying() || GetFPAnimator().IsHealingActive()) ? 0.30f : 1.0f;
-        float armedScale = armed ? 0.45f : 1.00f;
-        float w = bigHandExcess * actionDamp * armedScale;
+        float w = bigHandExcess * actionDamp;
         bigHandNormR = { 0.055f * w, -0.145f * w, 0.050f * w};
         bigHandNormL = {-0.055f * w, -0.145f * w, 0.050f * w};
     }
@@ -1604,6 +1615,14 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
     crossbowSyncPending_ = false;
     crossbowGunPtr_ = nullptr;
     if (armed && IsValidPtr(weaponPropBone) && IsValidPtr(bones_.rHand)) {
+        // Prevent Bip01 Prop2 from inheriting giant non-uniform R Hand bulk scales (e.g. 2.04x!)
+        // which would shear/stretch the weapon mesh and skew handle placement in the palm!
+        ogre.OldNodeSetInheritScale(weaponPropBone, false);
+        ogre.OldNodeSetScale(weaponPropBone, {1.0f, 1.0f, 1.0f});
+        ogre.OldNodeNeedUpdate(weaponPropBone, true);
+        propInheritScaleDisabled_ = true;
+        ogre.SkeletonUpdateTransforms(skel);
+
         Vec3 handPos = ogre.OldNodeGetDerivedPosition(bones_.rHand);
         Vec3 propPos = ogre.OldNodeGetDerivedPosition(weaponPropBone);
         Quat propOri = ogre.OldNodeGetDerivedOrientation(weaponPropBone);
@@ -1627,10 +1646,18 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             ? Quat::Slerp(origPropDerivedOri, targetPropOri, ikBlend)
             : targetPropOri;
 
-        ogre.OldNodeTranslate(weaponPropBone, desiredPropPos - propPos, TS_WORLD);
+        // Rotate first, then translate cleanly in world space (plus a 2nd-pass residual snap for
+        // non-uniformly scaled parent hands so the weapon hilt sits dead-center in the palm!)
         Quat deltaQ = (desiredPropOri * propOri.Inverse()).Normalized();
         ogre.OldNodeRotateQuat(weaponPropBone, deltaQ, TS_WORLD);
+        ogre.OldNodeTranslate(weaponPropBone, desiredPropPos - propPos, TS_WORLD);
         ogre.OldNodeNeedUpdate(weaponPropBone, true);
+        ogre.SkeletonUpdateTransforms(skel);
+        Vec3 propPosAfter = ogre.OldNodeGetDerivedPosition(weaponPropBone);
+        if (propPosAfter.IsFinite() && (desiredPropPos - propPosAfter).LengthSq() > 1e-4f) {
+            ogre.OldNodeTranslate(weaponPropBone, desiredPropPos - propPosAfter, TS_WORLD);
+            ogre.OldNodeNeedUpdate(weaponPropBone, true);
+        }
 
         // Exact world-space hilt & blade axis directly from our verified +Y weapon mesh axis (1:1 visual hitbox!)
         Vec3 bladeAxisSkel = desiredPropOri.Rotate({0.0f, 1.0f, 0.0f}).Normalized();
@@ -1677,7 +1704,20 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
 }
 
 void FirstPersonViewmodel::OnPostGetBoneMatrices(void* skel) {
-    if (!crossbowSyncPending_ || !IsValidPtr(skel) || skel != targetSkel_ || !IsValidPtr(crossbowGunPtr_)) {
+    if (!IsValidPtr(skel) || skel != targetSkel_) {
+        return;
+    }
+    // Unconditionally restore our temporary 1P chest-tuck on Bip01 Pelvis right after GPU skinning
+    // matrices have been baked, so Kenshi's skeleton NEVER stacks our tuck across consecutive frames!
+    if (pelvisTuckedThisFrame_) {
+        pelvisTuckedThisFrame_ = false;
+        if (pelvisBaseValid_ && IsValidPtr(bones_.pelvis) && savedPelvisBasePos_.IsFinite() && IsTargetCharStillLive()) {
+            auto& ogre = GetOgre();
+            ogre.OldNodeSetPosition(bones_.pelvis, savedPelvisBasePos_);
+            ogre.OldNodeNeedUpdate(bones_.pelvis, true);
+        }
+    }
+    if (!crossbowSyncPending_ || !IsValidPtr(crossbowGunPtr_)) {
         return;
     }
     crossbowSyncPending_ = false;

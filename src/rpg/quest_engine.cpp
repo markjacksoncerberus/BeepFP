@@ -479,6 +479,8 @@ void QuestEngine::ResetOnWorldUnload() {
     npcToPersona_.clear();
     observedEnslavedNpcs_.clear();
     g_captiveStartPos.clear();
+    dlgSpeakerNpc_ = nullptr;
+    dlgSpeakerSavedHold_ = false;
     duel_.opponentPtr = nullptr;
     duel_.active = false;
     bindScanTimer_ = 0.0f;
@@ -493,6 +495,8 @@ void QuestEngine::ResetAllProgress() {
     observedEnslavedNpcs_.clear();
     radiantMeta_.clear();
     g_captiveStartPos.clear();
+    dlgSpeakerNpc_ = nullptr;
+    dlgSpeakerSavedHold_ = false;
     duel_ = {};
     dlgOpen_ = false;
     dlgRewardMode_ = false;
@@ -625,6 +629,23 @@ void QuestEngine::Update(float dt) {
 
     // Live objective progression, duel monitoring & timed deadlines
     TickActiveObjectives(playerChar, dt);
+
+    // Keep the active quest dialogue speaker halted & facing the player so they NEVER wander off mid-chat!
+#ifndef BEEPFP_HEADLESS_TEST
+    if (!mock_.enabled && dlgOpen_ && IsValidPtr(playerChar) && IsValidPtr(dlgSpeakerNpc_) &&
+        npcToPersona_.find(dlgSpeakerNpc_) != npcToPersona_.end()) {
+        auto& k = GetKenshi();
+        if (!k.IsCharacterDead(dlgSpeakerNpc_) && !k.IsCharacterUnconsciousOrDead(dlgSpeakerNpc_)) {
+            k.SetDirectMovement(dlgSpeakerNpc_, {0.0f, 0.0f, 0.0f}, 0.0f);
+            Vec3 pPos = k.GetCharacterPosition(playerChar);
+            Vec3 nPos = k.GetCharacterPosition(dlgSpeakerNpc_);
+            Vec3 toPlayer{pPos.x - nPos.x, 0.0f, pPos.z - nPos.z};
+            if (toPlayer.LengthSq() > 0.04f) {
+                k.FaceDirection(dlgSpeakerNpc_, toPlayer.Normalized());
+            }
+        }
+    }
+#endif
 
     // Publish thread-safe HUD & Dialogue snapshots
     PublishSnapshots(playerChar);
@@ -783,6 +804,10 @@ void QuestEngine::RefreshPersonaBindings(void* playerChar) {
         }
 
         if (invalid || dead) {
+            if (dlgSpeakerNpc_ == npc) {
+                dlgSpeakerNpc_ = nullptr;
+                dlgSpeakerSavedHold_ = false;
+            }
             if (duel_.opponentPtr == npc) {
                 duel_.opponentPtr = nullptr;
                 if (duel_.active && !duel_.victoryTriggered) {
@@ -875,13 +900,51 @@ void QuestEngine::RefreshPersonaBindings(void* playerChar) {
     std::stable_sort(toBind.begin(), toBind.end(),
         [](const PersonaCand& a, const PersonaCand& b) { return a.priority < b.priority; });
 
+    // Count how many passive/ambient (non-active-quest) personas are already bound nearby so we don't
+    // flood every single patron in The Hub with quest icons — keep discovery organic!
+    constexpr int kMaxAmbientTownGivers = 5;
+    int ambientBoundCount = 0;
+    for (const auto& kv : personaToNpc_) {
+        if (activeTargetPersonas.find(kv.first) == activeTargetPersonas.end()) {
+            ++ambientBoundCount;
+        }
+    }
+
+    // Build quest-pair co-location map: if a quest's giver is already bound in the SAME homeTown,
+    // bind its counterpart/duelist near the giver (within 20..160u) so multi-character town quests
+    // stay naturally grouped in the same neighborhood instead of scattered across 750u!
+    std::unordered_map<std::string, Vec3> coLocateAnchor;
+    for (const auto& q : quests_) {
+        if (q.giverPersonaId.empty()) continue;
+        auto gIt = personaToNpc_.find(q.giverPersonaId);
+        if (gIt == personaToNpc_.end() || !IsValidPtr(gIt->second)) continue;
+        const QuestPersonaDef* gp = FindPersonaDef(q.giverPersonaId);
+        Vec3 gPos = k.GetCharacterPosition(gIt->second);
+        if (!gp || !gPos.IsFinite()) continue;
+        for (const auto& stg : q.stages) {
+            if (stg.targetPersonaId.empty() || stg.targetPersonaId == q.giverPersonaId) continue;
+            const QuestPersonaDef* tp = FindPersonaDef(stg.targetPersonaId);
+            if (tp && !tp->homeTown.empty() && !gp->homeTown.empty() && ContainsCI(tp->homeTown, gp->homeTown)) {
+                coLocateAnchor[tp->id] = gPos;
+            }
+        }
+    }
+
     for (const auto& item : toBind) {
         if (freeNpcs.empty()) break;
         const QuestPersonaDef& p = *item.def;
 
+        // Always bind tracked/active quest targets (priority 0-1); cap ambient undiscovered givers!
+        if (item.priority >= 2 && !devRoomActive) {
+            if (ambientBoundCount >= kMaxAmbientTownGivers) continue;
+        }
+
         Vec3 desiredPos = playerPos;
+        auto coIt = coLocateAnchor.find(p.id);
         if (devRoomActive && p.devRoomLocalOffset.LengthSq() > 0.01f) {
             desiredPos = DevRangeController::kDevRoomOrigin + p.devRoomLocalOffset;
+        } else if (coIt != coLocateAnchor.end()) {
+            desiredPos = coIt->second;
         } else if (!localSandbox && p.anchorWorld.LengthSq() > 1.0f) {
             desiredPos = p.anchorWorld;
         }
@@ -929,6 +992,9 @@ void QuestEngine::RefreshPersonaBindings(void* playerChar) {
 
         personaToNpc_[p.id] = chosen;
         npcToPersona_[chosen] = p.id;
+        if (item.priority >= 2) {
+            ++ambientBoundCount;
+        }
         if (p.isCaptive) {
             Vec3 cPos = k.GetCharacterPosition(chosen);
             if (cPos.IsFinite()) g_captiveStartPos[chosen] = cPos;
@@ -1561,6 +1627,17 @@ void QuestEngine::OpenDialogueWithPersona(const std::string& personaId, const st
 
     if (chosenNodeId.empty() && !openRewardImmediately) return;
 
+    // Release any previously halted speaker before binding the new speaker
+    if (IsValidPtr(dlgSpeakerNpc_)) {
+#ifndef BEEPFP_HEADLESS_TEST
+        if (!mock_.enabled && npcToPersona_.find(dlgSpeakerNpc_) != npcToPersona_.end()) {
+            GetKenshi().SetStandingOrder(dlgSpeakerNpc_, 12 /* HOLD */, dlgSpeakerSavedHold_);
+        }
+#endif
+        dlgSpeakerNpc_ = nullptr;
+        dlgSpeakerSavedHold_ = false;
+    }
+
     dlgOpen_ = true;
     dlgRewardMode_ = openRewardImmediately;
     dlgPersonaId_ = personaId;
@@ -1570,7 +1647,24 @@ void QuestEngine::OpenDialogueWithPersona(const std::string& personaId, const st
     void* playerChar = nullptr;
 #ifndef BEEPFP_HEADLESS_TEST
     if (!mock_.enabled) {
-        playerChar = GetKenshi().GetControlledCharacter();
+        auto& k = GetKenshi();
+        playerChar = k.GetControlledCharacter();
+        auto spIt = personaToNpc_.find(personaId);
+        if (spIt != personaToNpc_.end() && IsValidPtr(spIt->second) &&
+            !k.IsCharacterDead(spIt->second) && !k.IsCharacterUnconsciousOrDead(spIt->second)) {
+            dlgSpeakerNpc_ = spIt->second;
+            dlgSpeakerSavedHold_ = k.GetStandingOrder(dlgSpeakerNpc_, 12 /* HOLD */);
+            k.SetStandingOrder(dlgSpeakerNpc_, 12 /* HOLD */, true);
+            k.SetDirectMovement(dlgSpeakerNpc_, {0.0f, 0.0f, 0.0f}, 0.0f);
+            if (IsValidPtr(playerChar)) {
+                Vec3 pPos = k.GetCharacterPosition(playerChar);
+                Vec3 nPos = k.GetCharacterPosition(dlgSpeakerNpc_);
+                Vec3 toPlayer{pPos.x - nPos.x, 0.0f, pPos.z - nPos.z};
+                if (toPlayer.LengthSq() > 0.04f) {
+                    k.FaceDirection(dlgSpeakerNpc_, toPlayer.Normalized());
+                }
+            }
+        }
     }
 #endif
     {
@@ -1580,6 +1674,15 @@ void QuestEngine::OpenDialogueWithPersona(const std::string& personaId, const st
 }
 
 void QuestEngine::CloseDialogue() {
+#ifndef BEEPFP_HEADLESS_TEST
+    if (!mock_.enabled && IsValidPtr(dlgSpeakerNpc_)) {
+        if (npcToPersona_.find(dlgSpeakerNpc_) != npcToPersona_.end()) {
+            GetKenshi().SetStandingOrder(dlgSpeakerNpc_, 12 /* HOLD */, dlgSpeakerSavedHold_);
+        }
+    }
+#endif
+    dlgSpeakerNpc_ = nullptr;
+    dlgSpeakerSavedHold_ = false;
     dlgOpen_ = false;
     dlgRewardMode_ = false;
     dlgPersonaId_.clear();
@@ -1804,29 +1907,94 @@ void QuestEngine::ExecuteEffect(const DialogueEffect& eff, void* playerChar) {
     // 7. Real Kenshi world mutations
     if (!eff.startDuelPersonaId.empty()) {
         const QuestPersonaDef* dp = FindPersonaDef(eff.startDuelPersonaId);
-        duel_ = {};
-        duel_.active = true;
-        duel_.personaId = eff.startDuelPersonaId;
-        duel_.questId = targetQid;
-        duel_.opponentName = dp ? dp->displayName : eff.startDuelPersonaId;
-        duel_.opponentStartHp = 100.0f;
-        duel_.opponentHpFrac = 1.0f;
-        duel_.playerHpFrac = 1.0f;
+        const std::string oppName = dp ? dp->displayName : eff.startDuelPersonaId;
+        void* opponentNpc = nullptr;
+        bool opponentNearby = true;
 
         auto pIt = personaToNpc_.find(eff.startDuelPersonaId);
         if (pIt != personaToNpc_.end()) {
-            duel_.opponentPtr = pIt->second;
+            opponentNpc = pIt->second;
+        }
+
+#ifndef BEEPFP_HEADLESS_TEST
+        if (!mock_.enabled && IsValidPtr(playerChar)) {
+            auto& k = GetKenshi();
+            Vec3 pPos = k.GetCharacterPosition(playerChar);
+            constexpr float kMaxDuelStartDist = 95.0f; // 9.5m — opponent must actually be present!
+            auto isLiveNear = [&](void* npc) -> bool {
+                if (!IsValidPtr(npc) || k.IsCharacterDead(npc)) return false;
+                Vec3 nPos = k.GetCharacterPosition(npc);
+                return nPos.IsFinite() && (nPos - pPos).Length() <= kMaxDuelStartDist;
+            };
+
+            if (!isLiveNear(opponentNpc)) {
+                // Only bind a nearby bystander if the target persona actually belongs in this town/zone!
+                std::string curTown = k.GetCharacterTownName(playerChar);
+                bool townMatches = !dp || dp->homeTown.empty() ||
+                                   ContainsCI(dp->homeTown, "Any") ||
+                                   (!curTown.empty() && ContainsCI(curTown, dp->homeTown)) ||
+                                   sandboxLocalMode_.load() ||
+                                   GetDevRange().IsActive() || GetDevRange().IsInDevRoom();
+                opponentNpc = nullptr;
+                if (townMatches) {
+                    auto nearChars = k.GetNearbyCharacters(pPos, 65.0f, playerChar);
+                    float bestD = 1e9f;
+                    for (void* c : nearChars) {
+                        if (!IsValidPtr(c) || k.IsPlayerCharacter(c) || k.IsCharacterDead(c) || !k.IsCharacterHuman(c)) continue;
+                        if (npcToPersona_.find(c) != npcToPersona_.end()) continue;
+                        if (k.IsCharacterUnconsciousOrDead(c)) continue;
+                        float d = (k.GetCharacterPosition(c) - pPos).Length();
+                        if (d < bestD) { bestD = d; opponentNpc = c; }
+                    }
+                    if (IsValidPtr(opponentNpc)) {
+                        // Rebind persona cleanly to the nearby live rival!
+                        auto oldIt = personaToNpc_.find(eff.startDuelPersonaId);
+                        if (oldIt != personaToNpc_.end()) npcToPersona_.erase(oldIt->second);
+                        personaToNpc_[eff.startDuelPersonaId] = opponentNpc;
+                        npcToPersona_[opponentNpc] = eff.startDuelPersonaId;
+                    }
+                }
+            }
+            opponentNearby = isLiveNear(opponentNpc);
+        }
+#endif
+
+        if (!opponentNearby) {
+            // Never launch a phantom duel with an absent NPC across the map — track & guide the player!
+            if (!targetQid.empty()) {
+                trackedQuestId_ = targetQid;
+            }
+            EmitToast(NotifCat::Discovery, oppName + " isn't here — follow your compass to confront them!");
+            EmitFeed("TRACKING: Locate " + oppName + " to duel", 0xFFE8C87Au);
+        } else {
+            duel_ = {};
+            duel_.active = true;
+            duel_.personaId = eff.startDuelPersonaId;
+            duel_.questId = targetQid;
+            duel_.opponentName = oppName;
+            duel_.opponentStartHp = 100.0f;
+            duel_.opponentHpFrac = 1.0f;
+            duel_.playerHpFrac = 1.0f;
+            duel_.opponentPtr = opponentNpc;
+
 #ifndef BEEPFP_HEADLESS_TEST
             if (!mock_.enabled && IsValidPtr(duel_.opponentPtr)) {
-                GetKenshi().HealCharacterFull(duel_.opponentPtr);
-                GetKenshi().SetNpcDuelMode(duel_.opponentPtr, true);
+                auto& k = GetKenshi();
+                // Release dialogue HOLD immediately if dueling the speaker!
+                if (dlgSpeakerNpc_ == duel_.opponentPtr) {
+                    k.SetStandingOrder(dlgSpeakerNpc_, 12 /* HOLD */, false);
+                    dlgSpeakerNpc_ = nullptr;
+                    dlgSpeakerSavedHold_ = false;
+                }
+                k.HealCharacterFull(duel_.opponentPtr);
+                k.SetNpcDuelMode(duel_.opponentPtr, true);
                 duel_.opponentHpFrac = ComputeCharHpFrac(duel_.opponentPtr);
             }
 #endif
+            EmitToast(NotifCat::Combat, "HONOR DUEL BEGUN vs " + duel_.opponentName + "!");
+            EmitFeed("DUEL STARTED vs " + duel_.opponentName, 0xFF4488FFu);
+            EmitChime(true);
         }
-        EmitToast(NotifCat::Combat, "HONOR DUEL BEGUN vs " + duel_.opponentName + "!");
-        EmitFeed("DUEL STARTED vs " + duel_.opponentName, 0xFF4488FFu);
-        EmitChime(true);
     }
 
     if (!eff.freeSlavePersonaId.empty()) {
@@ -3188,11 +3356,15 @@ void QuestEngine::PublishSnapshots(void* playerChar) {
         }
     }
 
-    // Populate live 3D overhead markers for all bound NPC personas
+    // Populate live 3D overhead markers with natural discovery proximity & Line-Of-Sight filtering
+    // (no omniscient wallhack icon spam across towns!)
 #ifndef BEEPFP_HEADLESS_TEST
     if (!mock_.enabled) {
         auto& k = GetKenshi();
-        snap.markers.reserve(personaToNpc_.size());
+        std::vector<QuestMarkerRenderInfo> candidates;
+        candidates.reserve(personaToNpc_.size());
+        constexpr uint32_t kSolidLosMask = 0xFFE04u;
+
         for (const auto& kv : personaToNpc_) {
             void* npc = kv.second;
             if (!IsValidPtr(npc) || k.IsCharacterDead(npc)) continue;
@@ -3203,15 +3375,54 @@ void QuestEngine::PublishSnapshots(void* playerChar) {
             Vec3 pos = k.GetCharacterPosition(npc);
             if (!pos.IsFinite()) continue;
 
+            const bool isTracked = (!trackedTargetPersona.empty() && trackedTargetPersona == p->id) ||
+                                   (duel_.active && duel_.personaId == p->id);
+            const float distM = hasPlayerPos ? ((pos - playerPos).Length() * 0.1f) : 0.0f;
+
+            // Strict proximity caps: tracked targets up to 28m, active turn-ins up to 20m,
+            // undiscovered ambient NPCs ONLY within 11.5m AND unobstructed Line-of-Sight!
+            const float maxM = isTracked ? 28.0f : (mk == NpcMarkerKind::QuestTurnIn ? 20.0f : 11.5f);
+            if (hasPlayerPos && distM > maxM) continue;
+
+            if (!isTracked && hasPlayerPos && distM > 2.2f) {
+                Vec3 eyeFrom = playerPos + Vec3{0.0f, 16.5f, 0.0f};
+                Vec3 headTo  = pos + Vec3{0.0f, 16.5f, 0.0f};
+                Vec3 ray = headTo - eyeFrom;
+                float rayLen = ray.Length();
+                if (rayLen > 2.0f) {
+                    Vec3 hitPos{};
+                    if (k.RaycastWorld(eyeFrom, ray / rayLen, hitPos, kSolidLosMask)) {
+                        if ((hitPos - eyeFrom).Length() < rayLen - 3.5f) {
+                            continue; // Blocked by wall/building — keep discovery organic!
+                        }
+                    }
+                }
+            }
+
             QuestMarkerRenderInfo mi;
             mi.personaId = p->id;
             mi.displayName = p->displayName;
             mi.roleTitle = p->roleTitle;
             mi.markerKind = mk;
             mi.worldPos = pos;
-            mi.distanceMeters = hasPlayerPos ? ((pos - playerPos).Length() * 0.1f) : 0.0f;
-            mi.isTrackedTarget = (!trackedTargetPersona.empty() && trackedTargetPersona == p->id);
-            snap.markers.push_back(std::move(mi));
+            mi.distanceMeters = distM;
+            mi.isTrackedTarget = isTracked;
+            candidates.push_back(std::move(mi));
+        }
+
+        // Prioritize tracked targets first, then closest visible NPCs; cap non-tracked ambient markers to 3!
+        std::sort(candidates.begin(), candidates.end(), [](const QuestMarkerRenderInfo& a, const QuestMarkerRenderInfo& b) {
+            if (a.isTrackedTarget != b.isTrackedTarget) return a.isTrackedTarget > b.isTrackedTarget;
+            return a.distanceMeters < b.distanceMeters;
+        });
+        int ambientEmitted = 0;
+        snap.markers.reserve(std::min<size_t>(candidates.size(), 6));
+        for (auto& c : candidates) {
+            if (!c.isTrackedTarget && c.markerKind != NpcMarkerKind::QuestTurnIn) {
+                if (ambientEmitted >= 3) continue;
+                ++ambientEmitted;
+            }
+            snap.markers.push_back(std::move(c));
         }
     }
 #endif
