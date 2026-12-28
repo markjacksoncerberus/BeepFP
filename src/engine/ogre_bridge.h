@@ -54,6 +54,9 @@ struct OgreBridge {
     Vec3     OldNodeGetDerivedPosition(void* oldNode) const;
     Quat     OldNodeGetDerivedOrientation(void* oldNode) const;
     Vec3     OldNodeGetDerivedScale(void* oldNode) const;
+    void*    OldNodeGetParent(void* oldNode) const;
+    Vec3     OldBoneGetPositionalSize(void* oldBone) const;
+    Vec3     OldBoneGetSize(void* oldBone) const;
     void     OldNodeRotateQuat(void* oldNode, const Quat& q, int transformSpace) const;
     void     OldNodeNeedUpdate(void* oldNode, bool forceParentUpdate = true) const;
     void     OldNodeResetToInitial(void* oldNode) const;

@@ -4,6 +4,7 @@
 #include "combat/limb_hitboxes.h"
 #include "combat/blade_sweep.h"
 #include "viewmodel/fp_animator.h"
+#include "viewmodel/crossbow_profiles.h"
 #include "rpg/weapon_mods.h"
 #include <vector>
 #include <deque>
@@ -22,6 +23,7 @@ struct AimedLimbInfo {
     bool valid = false;
     std::string charName;
     std::string limbName;
+    PartTypeEnum partType = PART_TORSO;
     float health = 0.0f;
     float maxHealth = 100.0f;
     float distance = 0.0f;
@@ -77,6 +79,14 @@ struct CombatRenderSnapshot {
     bool crossbowHasAmmo = false;
     float crossbowReloadFrac = 0.0f;
     float crossbowAdsBlend = 0.0f;
+    float crossbowBloomRad = 0.0f;
+    float aimSwayPitchRad = 0.0f;
+    float aimSwayYawRad = 0.0f;
+    float camFovDeg = 85.0f;
+    float hitMarkerTimer = 0.0f;
+    bool  hitMarkerHeadshot = false;
+    float hitMarkerDamage = 0.0f;
+    std::string hitMarkerLimb;
     float heavyChargeFrac = 0.0f;
     bool heavyChargeReady = false;
     int  activeComboStep = 0;
@@ -105,6 +115,27 @@ public:
     // Called from Character::hitByHarpoon hook (RVA 0x439C90):
     // Arms KenshiAPI::CustomHitContext with the exact physical limb struck by the flying bolt!
     bool BeginPhysicsHarpoonHit(void* victim, void* shooter, void* harpoon);
+    void EndPhysicsHarpoonHit(void* victim, void* shooter, bool engineHitResult, float rawAppliedDamage);
+    void TriggerHitMarker(bool headshot, float damage, const char* limbName);
+
+    // Full skill-based crossbow dynamic bloom calculator (degrees, cone half-angle)
+    static float ComputeCrossbowBloomDeg(
+        void* ch,
+        const CrossbowModelProfile& xbowProfile,
+        const WeaponModStats& activeMods,
+        float adsBlend,
+        bool isMoving,
+        bool isSprinting,
+        bool isAirborne,
+        float recoilBloomDeg,
+        float armPenalty);
+
+    // Split blunt damage multiplier companion for HookedMedApplyDmg (thread-local / per-hit safe)
+    float ConsumePendingBluntDamageMult() {
+        float m = pendingBluntDamageMult_;
+        pendingBluntDamageMult_ = 1.0f;
+        return m;
+    }
 
     bool IsBlocking() const { return blocking_; }
     bool IsInParryWindow() const { return blocking_ && parryAttemptActive_ && blockHoldTime_ <= parryWindowLimit_; }
@@ -207,8 +238,46 @@ private:
     float crossbowReloadFrac_ = 0.0f;
     float crossbowFireCooldown_ = 0.0f;
     float crossbowMsgCooldown_ = 0.0f;
-    WeaponModStats lastFiredCrossbowMods_{};
-    bool  hasFiredCrossbowMods_ = false;
+    float recoilBloomDeg_ = 0.0f;
+    float currentCrossbowBloomRad_ = 0.0f;
+    float currentAimSwayPitchRad_ = 0.0f;
+    float currentAimSwayYawRad_ = 0.0f;
+    uint32_t recoilRngState_ = 0x9E3779B9u;
+
+    struct FiredBoltContext {
+        bool valid = false;
+        void* shooter = nullptr;
+        void* expectedTarget = nullptr;
+        Vec3 muzzlePos{};
+        Vec3 aimWorldPos{};
+        Vec3 shotDir{};
+        WeaponModStats mods{};
+        float ageSec = 0.0f;
+    };
+    static constexpr size_t kRecentBoltCapacity = 16;
+    FiredBoltContext recentBolts_[kRecentBoltCapacity]{};
+    size_t recentBoltHead_ = 0;
+
+    // Pending harpoon impact state between BeginPhysicsHarpoonHit and EndPhysicsHarpoonHit
+    struct PendingHarpoonImpact {
+        bool active = false;
+        bool isPlayerShot = false;
+        void* victim = nullptr;
+        void* struckPart = nullptr;
+        PartTypeEnum partType = PART_TORSO;
+        std::string victimName;
+        std::string limbName;
+        Vec3 impactWorldPos{};
+        float preHitLimbHp = 0.0f;
+    };
+    PendingHarpoonImpact pendingHarpoonImpact_{};
+    float pendingBluntDamageMult_ = 1.0f;
+
+    // HUD Hit Marker state
+    float hitMarkerTimer_ = 0.0f;
+    bool  hitMarkerHeadshot_ = false;
+    float hitMarkerDamage_ = 0.0f;
+    std::string hitMarkerLimb_;
 
     // Non-flashing unified target limb card hysteresis state
     void* stickyTargetChar_ = nullptr;

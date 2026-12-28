@@ -1,4 +1,5 @@
 #include "engine/kenshi_api.h"
+#include "core/config.h"
 #include "core/sigscan.h"
 #include "core/log.h"
 #include <windows.h>
@@ -406,7 +407,7 @@ void KenshiAPI::PruneActiveCharacters() {
     activeChars_.erase(
         std::remove_if(activeChars_.begin(), activeChars_.end(),
             [this](const ActiveCharEntry& e) {
-                return (frameCounter_ - e.lastSeenFrame) > 4;
+                return (frameCounter_ - e.lastSeenFrame) > 30;
             }),
         activeChars_.end());
 }
@@ -666,12 +667,26 @@ WeaponInfo KenshiAPI::GetWeaponInfo(void* ch) const {
     return info;
 }
 
+float KenshiAPI::GetRangedSkillMult(void* ch) const {
+    if (!IsValidPtr(ch)) return 1.0f;
+    void* stats = ReadField<void*>(ch, Off::CHAR_STATS, nullptr);
+    if (!IsValidPtr(stats)) return 1.0f;
+    float mult = ReadField<float>(stats, Off::STATS_SKILL_MULT_RANGED, 1.0f);
+    if (!std::isfinite(mult) || mult <= 0.0f) return 1.0f;
+    return std::clamp(mult, 0.25f, 2.5f);
+}
+
 float KenshiAPI::GetWeaponSkillLevel(void* ch, WeaponStyle style) const {
     if (!IsValidPtr(ch)) return 0.0f;
+    int dbgOverride = GetConfig().debugSkillLevelOverride;
+    if (dbgOverride >= 0 && IsPlayerCharacter(ch)) {
+        return std::clamp(static_cast<float>(dbgOverride), 0.0f, 150.0f);
+    }
     void* stats = ReadField<void*>(ch, Off::CHAR_STATS, nullptr);
     if (!IsValidPtr(stats)) return 0.0f;
 
     float baseSkill = 0.0f;
+    float mult = 1.0f;
     int bonus = 0;
     switch (style) {
         case WSTYLE_KATANA:
@@ -700,6 +715,7 @@ float KenshiAPI::GetWeaponSkillLevel(void* ch, WeaponStyle style) const {
             break;
         case WSTYLE_CROSSBOW:
             baseSkill = ReadField<float>(stats, Off::STATS_BOWS, 0.0f);
+            mult      = GetRangedSkillMult(ch);
             break;
         case WSTYLE_UNARMED:
         default:
@@ -709,7 +725,7 @@ float KenshiAPI::GetWeaponSkillLevel(void* ch, WeaponStyle style) const {
     }
     if (!std::isfinite(baseSkill)) baseSkill = 0.0f;
     bonus = std::clamp(bonus, -40, 40);
-    return std::clamp(baseSkill + static_cast<float>(bonus), 0.0f, 150.0f);
+    return std::clamp(baseSkill * mult + static_cast<float>(bonus), 0.0f, 150.0f);
 }
 
 namespace {
@@ -931,12 +947,33 @@ bool KenshiAPI::TickCrossbowReload(void* ch, void* gunPtr, bool& outReloading, f
 
 bool KenshiAPI::FireCrossbowAt(
     void* ch,
+    const Vec3& muzzleWorldPos,
+    const Vec3& aimWorldPos,
+    void* targetChar,
+    bool isAds,
+    float spreadMult,
+    float overrideInaccDeg,
+    float projSpeedMult,
+    float rangeMult) const
+{
+    if (!IsValidPtr(ch)) return false;
+    WeaponInfo wi = GetWeaponInfo(ch);
+    if (!wi.isCrossbow || !IsValidPtr(wi.gunPtr)) return false;
+    return FireCrossbowAt(ch, wi.gunPtr, targetChar, muzzleWorldPos, aimWorldPos,
+                          isAds, spreadMult, overrideInaccDeg, projSpeedMult, rangeMult);
+}
+
+bool KenshiAPI::FireCrossbowAt(
+    void* ch,
     void* gunPtr,
     void* targetChar,
     const Vec3& muzzleWorldPos,
     const Vec3& aimWorldPos,
     bool isAds,
-    float spreadMult) const
+    float spreadMult,
+    float overrideInaccDeg,
+    float projSpeedMult,
+    float rangeMult) const
 {
     if (!IsValidPtr(ch) || !IsValidPtr(gunPtr) || !aimWorldPos.IsFinite()) return false;
     if (ReadField<int>(gunPtr, 0x20, 0) <= 0) return false;
@@ -949,9 +986,12 @@ bool KenshiAPI::FireCrossbowAt(
     void*   boltMesh = ReadField<void*>(gunPtr, 0x70, nullptr);
 
     // 2. Sync gun+0xE4 (muzzlePos) so GunClassPersonal::getMuzzlePos (vtable[+0x48]) returns the EXACT
-    //    real-world Junkbow barrel tip (never stale (0,0,0)!), AND matches our FPS iron sights 1:1!
+    //    real-world barrel tip (never stale (0,0,0)!), AND matches our FPS iron sights 1:1!
+    //    Use dynamic height-safe 50u guard (2500.0f sq) so Eagle's Cross upward shots and tall
+    //    Shek/Skeleton/Giant characters never snap bolt spawn down to their knees/waist!
+    constexpr float kMaxMuzzleDistSq = 2500.0f;
     Vec3 chPos = GetCharacterPosition(ch);
-    Vec3 desiredMuzzle = (muzzleWorldPos.IsFinite() && (muzzleWorldPos - chPos).LengthSq() < 600.0f)
+    Vec3 desiredMuzzle = (muzzleWorldPos.IsFinite() && (muzzleWorldPos - chPos).LengthSq() < kMaxMuzzleDistSq)
         ? muzzleWorldPos
         : (chPos + Vec3{0.0f, 15.0f, 0.0f});
 
@@ -969,20 +1009,69 @@ bool KenshiAPI::FireCrossbowAt(
         WriteField<Vec3>(gunPtr, 0xE4, desiredMuzzle);
     }
 
-    // 3. Aim barrel & temporarily tighten vanilla RNG spread for responsive FPS iron-sight/scope shooting!
-    //    (Restored immediately after Gun::fire so stats/save data remain 100% unmodified!)
-    float savedInacc = ReadField<float>(gunPtr, 0x10, 0.1f);
-    float modSpread = std::isfinite(spreadMult) ? std::clamp(spreadMult, 0.10f, 2.0f) : 1.0f;
-    float fpsInaccMult = (isAds ? 0.10f : 0.35f) * modSpread;
-    if (std::isfinite(savedInacc) && savedInacc > 0.0f && savedInacc < 2.0f) {
-        WriteField<float>(gunPtr, 0x10, savedInacc * fpsInaccMult);
+    // 3. Aim barrel & temporarily apply exact skill-bloom inaccuracy + ballistic attachment multipliers.
+    //    (Every native GunClass field is restored immediately after GunClass::fire!)
+    const float savedRange      = ReadField<float>(gunPtr, 0x08, 0.0f);
+    const float savedInacc      = ReadField<float>(gunPtr, 0x10, 0.1f);
+    const float savedShootSpeed = ReadField<float>(gunPtr, 0x18, 0.0f);
+
+    Vec3 effectiveAimPos = aimWorldPos;
+    float writtenInacc = savedInacc;
+    if (std::isfinite(overrideInaccDeg) && overrideInaccDeg >= 0.0f) {
+        // Apply exact BeepFP skill+bloom+attachment angular cone directly to effectiveAimPos and set
+        // native gun->inaccuracy to 0.0f during GunClass::fire (0x43A730). This eliminates native
+        // skillT==1.0 zero-out at Lv 100 and guarantees 100% parity with ComputeCrossbowBloomDeg!
+        float coneDeg = std::clamp(overrideInaccDeg, 0.0f, 18.0f);
+        if (coneDeg > 1e-4f) {
+            Vec3 toAim = aimWorldPos - desiredMuzzle;
+            float dist = toAim.Length();
+            if (dist > 0.25f) {
+                Vec3 dir = toAim / dist;
+                Vec3 refUp = (std::fabs(dir.y) < 0.92f) ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
+                Vec3 basisX = dir.Cross(refUp).Normalized();
+                Vec3 basisY = basisX.Cross(dir).Normalized();
+                static uint64_t s_bloomRng = 0x9E3779B97F4A7C15ULL;
+                s_bloomRng ^= static_cast<uint64_t>(GetTickCount64()) + 0x517CC1B727220A95ULL;
+                auto nextF = [&]() -> float {
+                    s_bloomRng ^= s_bloomRng >> 12;
+                    s_bloomRng ^= s_bloomRng << 25;
+                    s_bloomRng ^= s_bloomRng >> 27;
+                    return static_cast<float>((s_bloomRng * 2685821657736338717ULL) >> 40) / 16777216.0f;
+                };
+                float rFrac = std::sqrt(std::clamp(nextF(), 0.0f, 1.0f));
+                float phi   = nextF() * 2.0f * PI;
+                float theta = rFrac * coneDeg * DEG2RAD;
+                float sinT  = std::sin(theta);
+                Vec3 spreadDir = (dir * std::cos(theta)
+                                + (basisX * std::cos(phi) + basisY * std::sin(phi)) * sinT).Normalized();
+                effectiveAimPos = desiredMuzzle + spreadDir * dist;
+            }
+        }
+        writtenInacc = 0.0f;
+        WriteField<float>(gunPtr, 0x10, 0.0f);
+    } else {
+        float modSpread = std::isfinite(spreadMult) ? std::clamp(spreadMult, 0.10f, 2.0f) : 1.0f;
+        float fpsInaccMult = (isAds ? 0.10f : 0.35f) * modSpread;
+        if (std::isfinite(savedInacc) && savedInacc > 0.0f && savedInacc < 50.0f) {
+            writtenInacc = savedInacc * fpsInaccMult;
+            WriteField<float>(gunPtr, 0x10, writtenInacc);
+        }
     }
+
+    const float clampedSpeedMult = std::isfinite(projSpeedMult) ? std::clamp(projSpeedMult, 0.5f, 2.0f) : 1.0f;
+    const float clampedRangeMult = std::isfinite(rangeMult)     ? std::clamp(rangeMult, 0.5f, 2.0f)     : 1.0f;
+    const bool modSpeed = (std::fabs(clampedSpeedMult - 1.0f) > 1e-4f) &&
+                          std::isfinite(savedShootSpeed) && savedShootSpeed > 1.0f;
+    const bool modRange = (std::fabs(clampedRangeMult - 1.0f) > 1e-4f) &&
+                          std::isfinite(savedRange) && savedRange > 1.0f;
+    if (modSpeed) WriteField<float>(gunPtr, 0x18, savedShootSpeed * clampedSpeedMult);
+    if (modRange) WriteField<float>(gunPtr, 0x08, savedRange * clampedRangeMult);
 
     if (IsValidPtr(vtbl)) {
         using FnAimAt = void (*)(void*, const Vec3*);
         auto fnAimAt = reinterpret_cast<FnAimAt>(vtbl[0x28 / sizeof(void*)]);
         if (IsValidPtr(reinterpret_cast<void*>(fnAimAt))) {
-            fnAimAt(gunPtr, &aimWorldPos);
+            fnAimAt(gunPtr, &effectiveAimPos);
         }
     }
 
@@ -999,10 +1088,12 @@ bool KenshiAPI::FireCrossbowAt(
     // 4. Fire real 3D flying Kenshi bolt via HarpoonManager (GunClass::fire @ RVA 0x43A730)
     using FnFire = void (*)(void* gun, void* shooter, void* target, int statType, const Vec3* aimPos);
     auto fnFire = reinterpret_cast<FnFire>(GetGameBase() + 0x43A730);
-    fnFire(gunPtr, ch, targetChar, 35 /* STAT_CROSSBOWS */, &aimWorldPos);
+    fnFire(gunPtr, ch, targetChar, 35 /* STAT_CROSSBOWS */, &effectiveAimPos);
 
-    // Restore original weapon inaccuracy rating immediately!
+    // Restore original weapon inaccuracy, projectile speed & range immediately!
     WriteField<float>(gunPtr, 0x10, savedInacc);
+    if (modSpeed) WriteField<float>(gunPtr, 0x18, savedShootSpeed);
+    if (modRange) WriteField<float>(gunPtr, 0x08, savedRange);
 
     // Play crisp local player Crossbow twang sound (never distance-culled!)
     SetSoundSwitch(ch, "Weapons", "Crossbow");
@@ -1013,8 +1104,10 @@ bool KenshiAPI::FireCrossbowAt(
         WriteField<float>(rc, 0x70, 0.4f);
     }
 
-    LogInfo("[CROSSBOW] FIRED! ch=\"%s\" gun=%p init=%u boltMesh=%p ads=%d muzzle=(%.1f,%.1f,%.1f) aim=(%.1f,%.1f,%.1f) target=\"%s\" ammoLeft=%d",
-            GetCharacterName(ch), gunPtr, (unsigned)gunInit, boltMesh, isAds ? 1 : 0,
+    WeaponInfo wiLog = GetWeaponInfo(ch);
+    LogInfo("[CROSSBOW] FIRED! ch=\"%s\" weap=\"%s\" gun=%p init=%u boltMesh=%p ads=%d spreadMult=%.2f inaccDeg=%.2f(written=%.2f) speedMult=%.2f rangeMult=%.2f muzzle=(%.1f,%.1f,%.1f) aim=(%.1f,%.1f,%.1f) target=\"%s\" ammoLeft=%d",
+            GetCharacterName(ch), wiLog.weaponName.c_str(), gunPtr, (unsigned)gunInit, boltMesh, isAds ? 1 : 0,
+            spreadMult, overrideInaccDeg, writtenInacc, clampedSpeedMult, clampedRangeMult,
             actualMuzzle.x, actualMuzzle.y, actualMuzzle.z,
             aimWorldPos.x, aimWorldPos.y, aimWorldPos.z,
             IsValidPtr(targetChar) ? GetCharacterName(targetChar) : "world",
@@ -1549,10 +1642,11 @@ uintptr_t SkillStatOffset(SkillStatId stat) {
         case SKILL_HEAVY:         return Off::STATS_HEAVY_WEAPONS;
         case SKILL_MARTIAL_ARTS:  return Off::STATS_UNARMED;
         case SKILL_CROSSBOWS:     return Off::STATS_BOWS;
-        case SKILL_POLEARMS:      return Off::STATS_POLEARMS;
-        case SKILL_MELEE_ATTACK:  return Off::STATS_MELEE_ATTACK;
-        case SKILL_MELEE_DEFENCE: return Off::STATS_MELEE_DEFENCE;
-        default:                  return Off::STATS_MELEE_ATTACK;
+        case SKILL_POLEARMS:          return Off::STATS_POLEARMS;
+        case SKILL_MELEE_ATTACK:      return Off::STATS_MELEE_ATTACK;
+        case SKILL_MELEE_DEFENCE:     return Off::STATS_MELEE_DEFENCE;
+        case SKILL_PRECISION_SHOOTING:return Off::STATS_FRIENDLY_FIRE;
+        default:                      return Off::STATS_MELEE_ATTACK;
     }
 }
 
@@ -1600,10 +1694,11 @@ const char* KenshiAPI::GetSkillStatName(SkillStatId stat) {
         case SKILL_HEAVY:         return "Heavy Weapons";
         case SKILL_MARTIAL_ARTS:  return "Martial Arts";
         case SKILL_CROSSBOWS:     return "Crossbows";
-        case SKILL_POLEARMS:      return "Polearms";
-        case SKILL_MELEE_ATTACK:  return "Melee Attack";
-        case SKILL_MELEE_DEFENCE: return "Melee Defence";
-        default:                  return "Skill";
+        case SKILL_POLEARMS:          return "Polearms";
+        case SKILL_MELEE_ATTACK:      return "Melee Attack";
+        case SKILL_MELEE_DEFENCE:     return "Melee Defence";
+        case SKILL_PRECISION_SHOOTING:return "Precision Shooting";
+        default:                      return "Skill";
     }
 }
 
@@ -1640,6 +1735,10 @@ float KenshiAPI::GetCharacterSkill(void* ch, SkillStatId stat) const {
     if (!IsValidPtr(stats)) return 0.0f;
     float v = ReadField<float>(stats, SkillStatOffset(stat), 0.0f);
     if (!std::isfinite(v)) return 0.0f;
+    if (stat == SKILL_PERCEPTION) {
+        int percBonus = std::clamp(ReadField<int>(stats, Off::STATS_BONUS_PERCEPTION, 0), -40, 40);
+        v += static_cast<float>(percBonus);
+    }
     return std::clamp(v, 0.0f, 150.0f);
 }
 

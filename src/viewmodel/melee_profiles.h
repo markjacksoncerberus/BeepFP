@@ -115,6 +115,20 @@ struct MeleeWeaponProfile {
     float leftHandPalmRoll = 0.0f; // Natural forearm/wrist roll so fingers curl around the haft (rad)
     float gripSlideMinY    = -1.80f; // Valid shaft slide range minimum Y (e.g. Polearm thrust)
     float gripSlideMaxY    = -1.20f; // Valid shaft slide range maximum Y
+
+    // Bespoke Walk / Jog / Run & Sprint cadence and locomotion personality
+    float walkStrideFreq     = 6.8f;   // Base stride angular speed (rad/s) at standard run (0.82)
+    float sprintStrideFreq   = 11.2f;  // Sprint stride angular speed (rad/s) at full sprint (1.0)
+    float walkBobAmp         = 0.018f; // Vertical 2x-harmonic walk/jog bounce (meters)
+    float walkSwayAmp        = 0.020f; // Lateral 1x-harmonic walk/jog sway (meters)
+    float walkPhaseLag       = 0.15f;  // Weight-induced phase lag on secondary weapon rock (rad)
+    Vec3  walkRPos{};                  // Archetype-unique walk/jog/run right-hand posture
+    Vec3  walkRRot{};                  // Archetype-unique walk/jog/run right-hand orientation
+    Vec3  walkLPos{};                  // Archetype-unique walk/jog/run left-hand posture
+    Vec3  walkLRot{};                  // Archetype-unique walk/jog/run left-hand orientation
+    float walkTorsoPitch     = 0.04f;  // Walk/jog forward torso lean (rad, <= 0.18f)
+    float walkTorsoYaw       = 0.00f;  // Walk/jog torso twist (rad)
+    float sprintSlideY       = 0.0f;   // Polearm left-hand shaft slide during sprint (Kenshi units)
 };
 
 namespace melee_detail {
@@ -238,25 +252,25 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*postRecoverySec*/    0.08f,
             /*bladeVisualLen*/     0.45f,
             // Ready stance: natural relaxed low posture when weapon is put away (snaps up into guard on block/combo!)
-            /*idleRPos*/           { 0.27f, -0.56f, 0.34f},
+            /*idleRPos*/           { 0.27f, -0.49f, 0.36f},
             /*idleRRot*/           { 0.10f, -0.14f, 0.08f},
-            /*idleLPos*/           {-0.27f, -0.56f, 0.34f},
+            /*idleLPos*/           {-0.27f, -0.49f, 0.36f},
             /*idleLRot*/           { 0.10f,  0.14f,-0.08f},
             /*idleRPole*/          { 0.72f, -0.84f,-0.46f},
             /*idleLPole*/          {-0.72f, -0.84f,-0.46f},
             /*idleTorsoYaw*/        0.00f,
             /*idleTorsoPitch*/      0.00f,
-            // Sprint carry: natural pumping runner arms
-            /*sprintRPos*/         { 0.28f, -0.44f, 0.40f},
-            /*sprintRRot*/         { 0.52f, -0.18f, 0.20f},
-            /*sprintLPos*/         {-0.28f, -0.44f, 0.40f},
-            /*sprintLRot*/         { 0.52f,  0.18f,-0.20f},
-            /*sprintRPole*/        { 0.88f, -0.62f,-0.48f},
-            /*sprintLPole*/        {-0.88f, -0.62f,-0.48f},
-            /*sprintTorsoPitch*/    0.16f,
+            // Sprint carry: crisp athletic 90-deg-elbow sprinter pump
+            /*sprintRPos*/         { 0.28f, -0.36f, 0.36f},
+            /*sprintRRot*/         { 0.62f, -0.22f, 0.22f},
+            /*sprintLPos*/         {-0.28f, -0.36f, 0.36f},
+            /*sprintLRot*/         { 0.62f,  0.22f,-0.22f},
+            /*sprintRPole*/        { 0.70f, -0.82f,-0.46f},
+            /*sprintLPole*/        {-0.70f, -0.82f,-0.46f},
+            /*sprintTorsoPitch*/    0.15f,
             /*sprintTorsoYaw*/      0.00f,
-            /*sprintBobAmp*/        0.036f,
-            /*sprintSwayAmp*/       0.055f,
+            /*sprintBobAmp*/        0.024f,
+            /*sprintSwayAmp*/       0.018f,
             /*sprintLeftOnWeapon*/  0.00f,
             // Block / Guard: tight high-cheek boxing shell
             /*blockRPos*/          { 0.16f, -0.18f, 0.46f},
@@ -272,7 +286,20 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*leftSprintGripLocal*/{ 0.00f,  0.00f, 0.00f},
             /*leftHandPalmRoll*/    0.00f,
             /*gripSlideMinY*/       0.00f,
-            /*gripSlideMaxY*/       0.00f
+            /*gripSlideMaxY*/       0.00f,
+            // Walk / Jog / Run: relaxed low alternating stride walk
+            /*walkStrideFreq*/      7.40f,
+            /*sprintStrideFreq*/   12.40f,
+            /*walkBobAmp*/          0.016f,
+            /*walkSwayAmp*/         0.014f,
+            /*walkPhaseLag*/        0.08f,
+            /*walkRPos*/           { 0.27f, -0.42f, 0.36f},
+            /*walkRRot*/           { 0.22f, -0.16f, 0.10f},
+            /*walkLPos*/           {-0.27f, -0.42f, 0.36f},
+            /*walkLRot*/           { 0.22f,  0.16f,-0.10f},
+            /*walkTorsoPitch*/      0.05f,
+            /*walkTorsoYaw*/        0.00f,
+            /*sprintSlideY*/        0.00f
         },
 
         // --------------------------------------------------------------------
@@ -294,21 +321,21 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*idleRRot*/           {-0.28f, -0.24f, 0.22f},
             /*idleLPos*/           { 0.06f, -0.38f, 0.30f},
             /*idleLRot*/           { 0.16f,  0.38f,-0.24f},
-            /*idleRPole*/          { 0.84f, -0.68f,-0.24f},
+            /*idleRPole*/          { 0.52f, -0.94f,-0.26f},
             /*idleLPole*/          {-0.68f, -0.80f,-0.22f},
             /*idleTorsoYaw*/        0.10f,
             /*idleTorsoPitch*/      0.03f,
-            // Sprint carry: sleek two-handed low diagonal samurai dash (center screen 100% clear!)
-            /*sprintRPos*/         { 0.22f, -0.30f, 0.32f},
-            /*sprintRRot*/         {-0.36f, -0.58f,-0.80f},
-            /*sprintLPos*/         { 0.06f, -0.40f, 0.28f},
+            // Sprint carry: sleek low-right Waki-gamae samurai dash (center screen 100% clear!)
+            /*sprintRPos*/         { 0.24f, -0.32f, 0.32f},
+            /*sprintRRot*/         {-0.38f, -0.58f,-0.80f},
+            /*sprintLPos*/         { 0.07f, -0.40f, 0.29f},
             /*sprintLRot*/         { 0.18f,  0.52f,-0.32f},
-            /*sprintRPole*/        { 0.94f, -0.56f,-0.40f},
+            /*sprintRPole*/        { 0.94f, -0.54f,-0.42f},
             /*sprintLPole*/        {-0.62f, -0.82f,-0.28f},
             /*sprintTorsoPitch*/    0.15f,
             /*sprintTorsoYaw*/     -0.12f,
-            /*sprintBobAmp*/        0.026f,
-            /*sprintSwayAmp*/       0.036f,
+            /*sprintBobAmp*/        0.020f,
+            /*sprintSwayAmp*/       0.024f,
             /*sprintLeftOnWeapon*/  1.00f,
             // Block / Guard: crisp diagonal samurai parry across upper-center line
             /*blockRPos*/          { 0.06f, -0.15f, 0.30f},
@@ -324,7 +351,20 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*leftSprintGripLocal*/{ 0.00f, -1.60f, -0.12f},
             /*leftHandPalmRoll*/   -0.32f,
             /*gripSlideMinY*/      -2.15f,
-            /*gripSlideMaxY*/      -0.32f
+            /*gripSlideMaxY*/      -0.32f,
+            // Walk / Jog / Run: composed gliding Chudan samurai march
+            /*walkStrideFreq*/      6.80f,
+            /*sprintStrideFreq*/   11.40f,
+            /*walkBobAmp*/          0.012f,
+            /*walkSwayAmp*/         0.014f,
+            /*walkPhaseLag*/        0.18f,
+            /*walkRPos*/           { 0.25f, -0.25f, 0.34f},
+            /*walkRRot*/           {-0.30f, -0.26f,-0.06f},
+            /*walkLPos*/           { 0.06f, -0.38f, 0.30f},
+            /*walkLRot*/           { 0.16f,  0.38f,-0.24f},
+            /*walkTorsoPitch*/      0.04f,
+            /*walkTorsoYaw*/        0.08f,
+            /*sprintSlideY*/        0.00f
         },
 
         // --------------------------------------------------------------------
@@ -345,21 +385,21 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*idleRRot*/           {-0.38f, -0.28f, 0.18f},
             /*idleLPos*/           {-0.24f, -0.34f, 0.36f},
             /*idleLRot*/           { 0.24f,  0.30f,-0.16f},
-            /*idleRPole*/          { 0.84f, -0.66f,-0.24f},
+            /*idleRPole*/          { 0.56f, -0.92f,-0.26f},
             /*idleLPole*/          {-0.78f, -0.76f,-0.32f},
             /*idleTorsoYaw*/       -0.08f,
             /*idleTorsoPitch*/      0.04f,
-            // Sprint carry: sleek low-right shinobi dash with left arm pumping freely
-            /*sprintRPos*/         { 0.30f, -0.34f, 0.30f},
-            /*sprintRRot*/         {-0.48f, -0.74f,-0.62f},
-            /*sprintLPos*/         {-0.24f, -0.36f, 0.36f},
-            /*sprintLRot*/         { 0.46f,  0.22f,-0.18f},
-            /*sprintRPole*/        { 0.94f, -0.58f,-0.46f},
-            /*sprintLPole*/        {-0.86f, -0.64f,-0.42f},
+            // Sprint carry: explosive tight low-right flank ninja dash with sharp free left-arm counter-pump
+            /*sprintRPos*/         { 0.31f, -0.36f, 0.31f},
+            /*sprintRRot*/         {-0.52f, -0.72f,-0.66f},
+            /*sprintLPos*/         {-0.25f, -0.36f, 0.36f},
+            /*sprintLRot*/         { 0.54f,  0.24f,-0.20f},
+            /*sprintRPole*/        { 0.95f, -0.52f,-0.48f},
+            /*sprintLPole*/        {-0.88f, -0.62f,-0.46f},
             /*sprintTorsoPitch*/    0.16f,
             /*sprintTorsoYaw*/     -0.10f,
-            /*sprintBobAmp*/        0.028f,
-            /*sprintSwayAmp*/       0.042f,
+            /*sprintBobAmp*/        0.022f,
+            /*sprintSwayAmp*/       0.022f,
             /*sprintLeftOnWeapon*/  0.00f,
             // Block / Guard: tight high-reflex diagonal short-blade parry
             /*blockRPos*/          { 0.14f, -0.14f, 0.38f},
@@ -375,7 +415,20 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*leftSprintGripLocal*/{ 0.00f, -1.40f, -0.06f},
             /*leftHandPalmRoll*/   -0.28f,
             /*gripSlideMinY*/      -1.70f,
-            /*gripSlideMaxY*/      -1.15f
+            /*gripSlideMaxY*/      -1.15f,
+            // Walk / Jog / Run: crouched prowling shinobi stalk
+            /*walkStrideFreq*/      7.60f,
+            /*sprintStrideFreq*/   12.60f,
+            /*walkBobAmp*/          0.013f,
+            /*walkSwayAmp*/         0.015f,
+            /*walkPhaseLag*/        0.06f,
+            /*walkRPos*/           { 0.26f, -0.28f, 0.34f},
+            /*walkRRot*/           {-0.44f, -0.34f, 0.14f},
+            /*walkLPos*/           {-0.24f, -0.34f, 0.36f},
+            /*walkLRot*/           { 0.30f,  0.34f,-0.18f},
+            /*walkTorsoPitch*/      0.09f,
+            /*walkTorsoYaw*/       -0.10f,
+            /*sprintSlideY*/        0.00f
         },
 
         // --------------------------------------------------------------------
@@ -396,21 +449,21 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*idleRRot*/           {-0.32f, -0.26f, 0.16f},
             /*idleLPos*/           {-0.26f, -0.40f, 0.30f},
             /*idleLRot*/           { 0.18f,  0.24f,-0.14f},
-            /*idleRPole*/          { 0.86f, -0.66f,-0.26f},
+            /*idleRPole*/          { 0.56f, -0.92f,-0.26f},
             /*idleLPole*/          {-0.82f, -0.78f,-0.38f},
             /*idleTorsoYaw*/       -0.14f,
             /*idleTorsoPitch*/      0.03f,
-            // Sprint carry: swept cavalry right-side carry with natural left-arm counterbalance
-            /*sprintRPos*/         { 0.30f, -0.34f, 0.32f},
-            /*sprintRRot*/         {-0.44f, -0.78f,-0.68f},
-            /*sprintLPos*/         {-0.26f, -0.38f, 0.34f},
-            /*sprintLRot*/         { 0.44f,  0.22f,-0.18f},
-            /*sprintRPole*/        { 0.94f, -0.58f,-0.44f},
-            /*sprintLPole*/        {-0.88f, -0.64f,-0.44f},
+            // Sprint carry: sweeping cavalry trail-run with graceful off-hand counterbalance
+            /*sprintRPos*/         { 0.31f, -0.35f, 0.32f},
+            /*sprintRRot*/         {-0.46f, -0.78f,-0.72f},
+            /*sprintLPos*/         {-0.27f, -0.37f, 0.34f},
+            /*sprintLRot*/         { 0.48f,  0.24f,-0.22f},
+            /*sprintRPole*/        { 0.94f, -0.54f,-0.46f},
+            /*sprintLPole*/        {-0.90f, -0.60f,-0.46f},
             /*sprintTorsoPitch*/    0.14f,
-            /*sprintTorsoYaw*/     -0.10f,
-            /*sprintBobAmp*/        0.030f,
-            /*sprintSwayAmp*/       0.044f,
+            /*sprintTorsoYaw*/     -0.12f,
+            /*sprintBobAmp*/        0.024f,
+            /*sprintSwayAmp*/       0.030f,
             /*sprintLeftOnWeapon*/  0.00f,
             // Block / Guard: crisp slanted cavalry/fencing parry guarding face & torso
             /*blockRPos*/          { 0.14f, -0.14f, 0.38f},
@@ -426,7 +479,20 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*leftSprintGripLocal*/{ 0.00f, -1.55f,  0.08f},
             /*leftHandPalmRoll*/   -0.25f,
             /*gripSlideMinY*/      -1.95f,
-            /*gripSlideMaxY*/      -1.20f
+            /*gripSlideMaxY*/      -1.20f,
+            // Walk / Jog / Run: upright swashbuckling duelist stride
+            /*walkStrideFreq*/      6.90f,
+            /*sprintStrideFreq*/   11.50f,
+            /*walkBobAmp*/          0.017f,
+            /*walkSwayAmp*/         0.020f,
+            /*walkPhaseLag*/        0.16f,
+            /*walkRPos*/           { 0.26f, -0.25f, 0.36f},
+            /*walkRRot*/           {-0.34f, -0.28f, 0.12f},
+            /*walkLPos*/           {-0.27f, -0.38f, 0.30f},
+            /*walkLRot*/           { 0.20f,  0.24f,-0.16f},
+            /*walkTorsoPitch*/      0.03f,
+            /*walkTorsoYaw*/       -0.14f,
+            /*sprintSlideY*/        0.00f
         },
 
         // --------------------------------------------------------------------
@@ -446,25 +512,25 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*bladeVisualLen*/     1.32f,
             // Ready stance: ICONIC VOM TAG / OVER-RIGHT-SHOULDER colossal greatsword guard!
             // Huge blade rests angled back-right over the shoulder, leaving center screen wide open!
-            /*idleRPos*/           { 0.25f, -0.09f, 0.30f},
+            /*idleRPos*/           { 0.25f, -0.16f, 0.32f},
             /*idleRRot*/           { 0.14f, -0.28f,-0.66f},
             /*idleLPos*/           { 0.04f, -0.32f, 0.32f},
             /*idleLRot*/           { 0.14f,  0.46f,-0.32f},
-            /*idleRPole*/          { 0.96f, -0.34f,-0.24f},
+            /*idleRPole*/          { 0.62f, -0.88f,-0.26f},
             /*idleLPole*/          {-0.68f, -0.78f,-0.18f},
             /*idleTorsoYaw*/       -0.16f,
             /*idleTorsoPitch*/      0.04f,
-            // Sprint carry: titanic low-right two-handed drag/carry (massive weight felt in every stride!)
-            /*sprintRPos*/         { 0.24f, -0.30f, 0.32f},
+            // Sprint carry: thunderous low-right two-handed momentum haul (rPos.x >= 0.24, blade far right clear!)
+            /*sprintRPos*/         { 0.28f, -0.32f, 0.32f},
             /*sprintRRot*/         {-0.26f, -0.54f,-0.92f},
-            /*sprintLPos*/         { 0.02f, -0.40f, 0.30f},
+            /*sprintLPos*/         { 0.04f, -0.40f, 0.30f},
             /*sprintLRot*/         { 0.16f,  0.54f,-0.34f},
             /*sprintRPole*/        { 0.96f, -0.52f,-0.40f},
-            /*sprintLPole*/        {-0.60f, -0.82f,-0.24f},
-            /*sprintTorsoPitch*/    0.18f,
+            /*sprintLPole*/        {-0.62f, -0.82f,-0.24f},
+            /*sprintTorsoPitch*/    0.16f,
             /*sprintTorsoYaw*/     -0.16f,
-            /*sprintBobAmp*/        0.040f,
-            /*sprintSwayAmp*/       0.052f,
+            /*sprintBobAmp*/        0.036f,
+            /*sprintSwayAmp*/       0.032f,
             /*sprintLeftOnWeapon*/  1.00f,
             // Block / Guard: fortress diagonal two-handed cross-brace using the massive broad flat!
             /*blockRPos*/          { 0.06f, -0.16f, 0.28f},
@@ -480,7 +546,20 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*leftSprintGripLocal*/{ 0.00f, -2.65f, -0.06f},
             /*leftHandPalmRoll*/   -0.38f,
             /*gripSlideMinY*/      -3.45f,
-            /*gripSlideMaxY*/      -0.35f
+            /*gripSlideMaxY*/      -0.35f,
+            // Walk / Jog / Run: iconic Vom Tag over-right-shoulder lumbering march (heavy delayed lag=0.52 rock!)
+            /*walkStrideFreq*/      5.40f,
+            /*sprintStrideFreq*/    9.40f,
+            /*walkBobAmp*/          0.026f,
+            /*walkSwayAmp*/         0.024f,
+            /*walkPhaseLag*/        0.52f,
+            /*walkRPos*/           { 0.26f, -0.18f, 0.32f},
+            /*walkRRot*/           { 0.14f, -0.28f,-0.68f},
+            /*walkLPos*/           { 0.04f, -0.33f, 0.32f},
+            /*walkLRot*/           { 0.14f,  0.46f,-0.32f},
+            /*walkTorsoPitch*/      0.06f,
+            /*walkTorsoYaw*/       -0.14f,
+            /*sprintSlideY*/        0.00f
         },
 
         // --------------------------------------------------------------------
@@ -503,21 +582,21 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*idleRRot*/           { 0.04f, -0.26f,-0.22f},
             /*idleLPos*/           { 0.10f, -0.36f, 0.30f},
             /*idleLRot*/           { 0.16f,  0.42f,-0.28f},
-            /*idleRPole*/          { 0.88f, -0.58f,-0.24f},
+            /*idleRPole*/          { 0.58f, -0.90f,-0.26f},
             /*idleLPole*/          {-0.68f, -0.78f,-0.22f},
             /*idleTorsoYaw*/       -0.08f,
             /*idleTorsoPitch*/      0.04f,
-            // Sprint carry: menacing two-handed low-right executioner charge
-            /*sprintRPos*/         { 0.22f, -0.30f, 0.32f},
-            /*sprintRRot*/         {-0.34f, -0.56f,-0.84f},
-            /*sprintLPos*/         { 0.04f, -0.40f, 0.30f},
+            // Sprint carry: fierce mid-right upright crusader cleaver charge (distinct from low-trailing Katana/Heavy!)
+            /*sprintRPos*/         { 0.26f, -0.28f, 0.34f},
+            /*sprintRRot*/         {-0.14f, -0.44f,-0.48f},
+            /*sprintLPos*/         { 0.05f, -0.40f, 0.30f},
             /*sprintLRot*/         { 0.18f,  0.52f,-0.32f},
             /*sprintRPole*/        { 0.94f, -0.54f,-0.40f},
             /*sprintLPole*/        {-0.62f, -0.82f,-0.26f},
-            /*sprintTorsoPitch*/    0.16f,
+            /*sprintTorsoPitch*/    0.15f,
             /*sprintTorsoYaw*/     -0.14f,
-            /*sprintBobAmp*/        0.034f,
-            /*sprintSwayAmp*/       0.044f,
+            /*sprintBobAmp*/        0.030f,
+            /*sprintSwayAmp*/       0.028f,
             /*sprintLeftOnWeapon*/  1.00f,
             // Block / Guard: heavy armored diagonal cross-parry
             /*blockRPos*/          { 0.06f, -0.15f, 0.30f},
@@ -533,7 +612,20 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*leftSprintGripLocal*/{ 0.00f, -1.85f, -0.06f},
             /*leftHandPalmRoll*/   -0.34f,
             /*gripSlideMinY*/      -2.30f,
-            /*gripSlideMaxY*/      -0.35f
+            /*gripSlideMaxY*/      -0.35f,
+            // Walk / Jog / Run: intimidating upright paladin march
+            /*walkStrideFreq*/      5.90f,
+            /*sprintStrideFreq*/   10.20f,
+            /*walkBobAmp*/          0.022f,
+            /*walkSwayAmp*/         0.022f,
+            /*walkPhaseLag*/        0.38f,
+            /*walkRPos*/           { 0.22f, -0.20f, 0.34f},
+            /*walkRRot*/           { 0.02f, -0.26f,-0.26f},
+            /*walkLPos*/           { 0.10f, -0.36f, 0.30f},
+            /*walkLRot*/           { 0.16f,  0.42f,-0.28f},
+            /*walkTorsoPitch*/      0.05f,
+            /*walkTorsoYaw*/       -0.08f,
+            /*sprintSlideY*/        0.00f
         },
 
         // --------------------------------------------------------------------
@@ -554,21 +646,21 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*idleRRot*/           {-0.12f, -0.26f, 0.08f},
             /*idleLPos*/           {-0.26f, -0.36f, 0.34f},
             /*idleLRot*/           { 0.22f,  0.28f,-0.16f},
-            /*idleRPole*/          { 0.86f, -0.62f,-0.26f},
+            /*idleRPole*/          { 0.58f, -0.90f,-0.26f},
             /*idleLPole*/          {-0.80f, -0.76f,-0.34f},
             /*idleTorsoYaw*/       -0.10f,
             /*idleTorsoPitch*/      0.04f,
-            // Sprint carry: vicious 1H brawler dash
+            // Sprint carry: vicious 1H raider sprint (-0.62 RIGHT, clear of crosshair!)
             /*sprintRPos*/         { 0.30f, -0.34f, 0.32f},
-            /*sprintRRot*/         {-0.40f, -0.74f,-0.64f},
+            /*sprintRRot*/         {-0.40f, -0.70f,-0.62f},
             /*sprintLPos*/         {-0.26f, -0.38f, 0.36f},
-            /*sprintLRot*/         { 0.46f,  0.22f,-0.18f},
-            /*sprintRPole*/        { 0.94f, -0.58f,-0.44f},
-            /*sprintLPole*/        {-0.88f, -0.64f,-0.42f},
+            /*sprintLRot*/         { 0.48f,  0.24f,-0.20f},
+            /*sprintRPole*/        { 0.94f, -0.56f,-0.44f},
+            /*sprintLPole*/        {-0.88f, -0.62f,-0.42f},
             /*sprintTorsoPitch*/    0.15f,
             /*sprintTorsoYaw*/     -0.10f,
-            /*sprintBobAmp*/        0.032f,
-            /*sprintSwayAmp*/       0.044f,
+            /*sprintBobAmp*/        0.026f,
+            /*sprintSwayAmp*/       0.026f,
             /*sprintLeftOnWeapon*/  0.00f,
             // Block / Guard: stout 1H hatchet cross-parry
             /*blockRPos*/          { 0.14f, -0.14f, 0.38f},
@@ -584,7 +676,20 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*leftSprintGripLocal*/{ 0.00f, -1.65f, -0.04f},
             /*leftHandPalmRoll*/   -0.28f,
             /*gripSlideMinY*/      -2.00f,
-            /*gripSlideMaxY*/      -1.25f
+            /*gripSlideMaxY*/      -1.25f,
+            // Walk / Jog / Run: choppy hatchet-brawler swagger
+            /*walkStrideFreq*/      6.70f,
+            /*sprintStrideFreq*/   11.30f,
+            /*walkBobAmp*/          0.020f,
+            /*walkSwayAmp*/         0.020f,
+            /*walkPhaseLag*/        0.22f,
+            /*walkRPos*/           { 0.25f, -0.24f, 0.35f},
+            /*walkRRot*/           {-0.14f, -0.28f,-0.08f},
+            /*walkLPos*/           {-0.26f, -0.36f, 0.34f},
+            /*walkLRot*/           { 0.24f,  0.28f,-0.18f},
+            /*walkTorsoPitch*/      0.05f,
+            /*walkTorsoYaw*/       -0.08f,
+            /*sprintSlideY*/        0.00f
         },
 
         // --------------------------------------------------------------------
@@ -604,27 +709,27 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*swingTimeScale*/     1.16f,
             /*postRecoverySec*/    0.18f,
             /*bladeVisualLen*/     1.34f,
-            // Ready stance: iconic wide-spaced spear/naginata forward guard!
-            // Right hand anchors rear shaft at Y=0 near ribs; left hand grips FORWARD along shaft (+2.45u)!
-            /*idleRPos*/           { 0.26f, -0.34f, 0.08f},
-            /*idleRRot*/           {-0.64f,  0.14f, 0.30f},
-            /*idleLPos*/           { 0.02f, -0.22f, 0.32f},
+            // Ready stance: iconic wide-spaced spear/naginata/staff forward guard (center crosshair 100% clear!)
+            // Right hand anchors rear shaft at Y=0 near ribs; left hand grips FORWARD along shaft (+2.35u)!
+            /*idleRPos*/           { 0.36f, -0.36f, 0.28f},
+            /*idleRRot*/           {-0.46f, -0.24f, 0.12f},
+            /*idleLPos*/           { 0.08f, -0.22f, 0.32f},
             /*idleLRot*/           { 0.14f,  0.40f,-0.22f},
-            /*idleRPole*/          { 0.86f, -0.68f,-0.40f},
+            /*idleRPole*/          { 0.62f, -0.90f,-0.34f},
             /*idleLPole*/          {-0.76f, -0.74f,-0.16f},
             /*idleTorsoYaw*/       -0.14f,
             /*idleTorsoPitch*/      0.05f,
-            // Sprint carry: heroic two-handed diagonal spear-runner carry across chest!
-            /*sprintRPos*/         { 0.22f, -0.34f, 0.12f},
-            /*sprintRRot*/         {-0.36f, -0.20f, 0.94f},
-            /*sprintLPos*/         {-0.10f, -0.20f, 0.30f},
+            // Sprint carry: couched low-right lancer charge (shaft 100% clear of crosshair & reachable 0.60x..2.25x!)
+            /*sprintRPos*/         { 0.34f, -0.39f, 0.30f},
+            /*sprintRRot*/         {-0.68f, -0.36f,-0.18f},
+            /*sprintLPos*/         {-0.06f, -0.24f, 0.30f},
             /*sprintLRot*/         { 0.18f,  0.46f,-0.26f},
-            /*sprintRPole*/        { 0.90f, -0.62f,-0.38f},
+            /*sprintRPole*/        { 0.90f, -0.60f,-0.38f},
             /*sprintLPole*/        {-0.76f, -0.70f,-0.18f},
-            /*sprintTorsoPitch*/    0.16f,
-            /*sprintTorsoYaw*/      0.10f,
-            /*sprintBobAmp*/        0.032f,
-            /*sprintSwayAmp*/       0.040f,
+            /*sprintTorsoPitch*/    0.15f,
+            /*sprintTorsoYaw*/      0.08f,
+            /*sprintBobAmp*/        0.024f,
+            /*sprintSwayAmp*/       0.022f,
             /*sprintLeftOnWeapon*/  1.00f,
             // Block / Guard: wide diagonal two-handed cross-shaft brace!
             /*blockRPos*/          { 0.20f, -0.32f, 0.19f},
@@ -634,13 +739,26 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*blockRPole*/         { 0.78f, -0.64f, 0.04f},
             /*blockLPole*/         {-0.74f, -0.64f, 0.08f},
             /*blockLeftOnWeapon*/   1.00f,
-            // Exact 3D forward-shaft grip contacts (lands directly on wooden shaft of ALL 5 polearms!)
-            /*leftGripLocal*/      { 0.00f,  2.45f, -0.06f},
-            /*leftGuardGripLocal*/ { 0.00f,  2.55f, -0.06f},
-            /*leftSprintGripLocal*/{ 0.00f,  2.40f, -0.06f},
+            // Exact 3D forward-shaft grip contacts (lands directly on wooden shaft of ALL 5 polearms; never crosses Y=0!)
+            /*leftGripLocal*/      { 0.00f,  2.35f, -0.06f},
+            /*leftGuardGripLocal*/ { 0.00f,  2.45f, -0.06f},
+            /*leftSprintGripLocal*/{ 0.00f,  2.30f, -0.06f},
             /*leftHandPalmRoll*/    0.42f,
-            /*gripSlideMinY*/      -3.00f,
-            /*gripSlideMaxY*/       3.40f
+            /*gripSlideMinY*/       1.35f,
+            /*gripSlideMaxY*/       3.40f,
+            // Walk / Jog / Run: sentinel spearman/monk march
+            /*walkStrideFreq*/      6.20f,
+            /*sprintStrideFreq*/   10.50f,
+            /*walkBobAmp*/          0.018f,
+            /*walkSwayAmp*/         0.016f,
+            /*walkPhaseLag*/        0.30f,
+            /*walkRPos*/           { 0.36f, -0.37f, 0.28f},
+            /*walkRRot*/           {-0.46f, -0.28f, 0.02f},
+            /*walkLPos*/           { 0.08f, -0.22f, 0.32f},
+            /*walkLRot*/           { 0.14f,  0.40f,-0.22f},
+            /*walkTorsoPitch*/      0.05f,
+            /*walkTorsoYaw*/       -0.12f,
+            /*sprintSlideY*/        0.15f
         },
 
         // --------------------------------------------------------------------
@@ -667,17 +785,17 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*idleLPole*/          {-0.78f, -0.74f,-0.32f},
             /*idleTorsoYaw*/       -0.12f,
             /*idleTorsoPitch*/      0.04f,
-            // Sprint carry: aggressive 1H enforcer charge with pumping left fist
-            /*sprintRPos*/         { 0.30f, -0.32f, 0.30f},
-            /*sprintRRot*/         {-0.32f, -0.68f,-0.62f},
+            // Sprint carry: heavy bruiser brawler run with pumping left fist
+            /*sprintRPos*/         { 0.30f, -0.33f, 0.31f},
+            /*sprintRRot*/         {-0.32f, -0.66f,-0.60f},
             /*sprintLPos*/         {-0.26f, -0.36f, 0.36f},
-            /*sprintLRot*/         { 0.48f,  0.22f,-0.18f},
-            /*sprintRPole*/        { 0.94f, -0.56f,-0.44f},
-            /*sprintLPole*/        {-0.88f, -0.62f,-0.42f},
-            /*sprintTorsoPitch*/    0.16f,
+            /*sprintLRot*/         { 0.52f,  0.24f,-0.20f},
+            /*sprintRPole*/        { 0.94f, -0.54f,-0.44f},
+            /*sprintLPole*/        {-0.88f, -0.60f,-0.42f},
+            /*sprintTorsoPitch*/    0.15f,
             /*sprintTorsoYaw*/     -0.10f,
-            /*sprintBobAmp*/        0.034f,
-            /*sprintSwayAmp*/       0.046f,
+            /*sprintBobAmp*/        0.028f,
+            /*sprintSwayAmp*/       0.028f,
             /*sprintLeftOnWeapon*/  0.00f,
             // Block / Guard: stout enforcer diagonal baton/jitte blade-catcher parry!
             /*blockRPos*/          { 0.14f, -0.14f, 0.38f},
@@ -693,7 +811,20 @@ inline const MeleeWeaponProfile& GetMeleeProfile(MeleeArchetype arch) {
             /*leftSprintGripLocal*/{ 0.00f, -1.60f,  0.00f},
             /*leftHandPalmRoll*/   -0.25f,
             /*gripSlideMinY*/      -2.00f,
-            /*gripSlideMaxY*/      -1.20f
+            /*gripSlideMaxY*/      -1.20f,
+            // Walk / Jog / Run: cocky street-enforcer shoulder-propped club swagger (rhythmic club bounce!)
+            /*walkStrideFreq*/      6.40f,
+            /*sprintStrideFreq*/   11.00f,
+            /*walkBobAmp*/          0.024f,
+            /*walkSwayAmp*/         0.022f,
+            /*walkPhaseLag*/        0.32f,
+            /*walkRPos*/           { 0.26f, -0.20f, 0.33f},
+            /*walkRRot*/           { 0.22f, -0.24f,-0.34f},
+            /*walkLPos*/           {-0.25f, -0.33f, 0.34f},
+            /*walkLRot*/           { 0.28f,  0.30f,-0.16f},
+            /*walkTorsoPitch*/      0.04f,
+            /*walkTorsoYaw*/       -0.10f,
+            /*sprintSlideY*/        0.00f
         }
     };
 

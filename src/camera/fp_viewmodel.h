@@ -108,6 +108,8 @@ private:
     bool  pelvisBaseValid_ = false;
     bool  pelvisTuckedThisFrame_ = false;
     bool  propInheritScaleDisabled_ = false;
+    bool  leftArmStump_ = false;
+    bool  rightArmStump_ = false;
     float airChestTuckBlend_ = 0.0f;
     float sceneNodeYOffset_ = 0.0f;
     int64_t lastQpc_ = 0;

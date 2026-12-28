@@ -1,4 +1,5 @@
 #include "viewmodel/melee_choreography.h"
+#include "viewmodel/melee_profiles.h"
 #include <algorithm>
 #include <cmath>
 
@@ -801,15 +802,18 @@ void EvalDrawnSprintPose(
     float moveBlend,
     float sprintBlend,
     float strafeInput,
-    MeleeChoreoEval& inOutPose)
+    MeleeChoreoEval& inOutPose,
+    float locoSpeed)
 {
     const int arch = SanitizeArchetype(archetypeId);
+    const MeleeWeaponProfile& mp = GetMeleeProfile(static_cast<MeleeArchetype>(arch));
     walkPhase   = SafeFloat(walkPhase);
     moveBlend   = std::clamp(SafeFloat(moveBlend), 0.0f, 1.0f);
     sprintBlend = std::clamp(SafeFloat(sprintBlend), 0.0f, 1.0f);
     strafeInput = std::clamp(SafeFloat(strafeInput), -1.0f, 1.0f);
+    locoSpeed   = std::clamp(SafeFloat(locoSpeed, 0.82f), 0.15f, 1.25f);
 
-    const bool twoHanded = IsArchetypeTwoHanded(arch);
+    const bool twoHanded = mp.isTwoHanded;
     inOutPose.useSprintGrip = (sprintBlend > 0.25f);
     inOutPose.leftHandOnWeaponWeight = twoHanded ? 1.0f : 0.0f;
     inOutPose.leftHandSlideY = 0.0f;
@@ -819,201 +823,319 @@ void EvalDrawnSprintPose(
         return;
     }
 
-    // Smooth walk -> jog -> sprint weights
-    const float jogW    = SmootherStep(0.0f, 1.0f, moveBlend) * (1.0f - sprintBlend * 0.65f);
-    const float sprintW = SmootherStep(0.0f, 1.0f, sprintBlend);
+    // Smooth 4-tier locomotion weights: Walk (0.35) -> Jog (0.60) -> Run (0.82) -> Sprint (1.0)
+    const float walkW     = SmootherStep(0.0f, 1.0f, moveBlend);
+    const float sprintW   = SmootherStep(0.0f, 1.0f, sprintBlend);
+    const float paceScale = std::clamp(0.46f + 0.66f * locoSpeed, 0.55f, 1.15f);
+    const float walkPoseW = walkW * std::clamp(0.68f + 0.38f * locoSpeed, 0.0f, 1.0f);
 
-    const float s1 = std::sin(walkPhase);
-    const float c1 = std::cos(walkPhase);
-    const float s2 = std::sin(walkPhase * 2.0f);
-    const float c2 = std::cos(walkPhase * 2.0f);
+    const float s1    = std::sin(walkPhase);
+    const float c1    = std::cos(walkPhase);
+    const float s2    = std::sin(walkPhase * 2.0f);
+    const float c2    = std::cos(walkPhase * 2.0f);
+    const float s1Lag = std::sin(walkPhase - mp.walkPhaseLag);
+    const float c2Lag = std::cos(walkPhase * 2.0f - mp.walkPhaseLag * 1.4f);
+    const float s2Lag = std::sin(walkPhase * 2.0f - mp.walkPhaseLag * 1.2f);
+    const float bob2    = -0.5f * c2 - 0.5f;    // [-1, 0], dips cleanly on foot plant
+    const float bob2Lag = -0.5f * c2Lag - 0.5f; // [-1, 0], weight-delayed secondary settle
 
-    // Subtle walk/jog cadence applied before full sprint carry takes over
-    if (jogW > 0.005f) {
-        float jogSwayX = s1 * 0.018f * jogW;
-        float jogBobY  = (-0.5f * c2 - 0.5f) * 0.016f * jogW;
-        float jogFwdZ  = s2 * 0.010f * jogW;
-        inOutPose.rPos += Vec3{jogSwayX, jogBobY, jogFwdZ};
-        inOutPose.rRot += Vec3{c2 * 0.024f * jogW, s1 * 0.025f * jogW, -s1 * 0.030f * jogW};
-        if (!twoHanded) {
-            float offPump = s1 * 0.055f * jogW;
-            inOutPose.lPos += Vec3{-jogSwayX * 0.6f, jogBobY + std::max(0.0f, offPump) * 0.35f, offPump};
-            inOutPose.lRot += Vec3{offPump * 1.4f, 0.0f, 0.0f};
-        } else {
-            inOutPose.lPos += Vec3{jogSwayX * 0.85f, jogBobY * 0.90f, jogFwdZ * 0.85f};
-        }
-        inOutPose.torsoEuler.x += 0.04f * jogW;
-        inOutPose.torsoEuler.y += s1 * 0.032f * jogW;
-        inOutPose.torsoEuler.z += (-strafeInput * 0.045f - s1 * 0.018f) * jogW;
-    }
-
-    if (sprintW <= 0.005f) {
-        SanitizePose(inOutPose);
-        return;
-    }
-
-    // Bespoke archetype sprint target poses + rhythmic stride dynamics
-    Vec3 rSprPos = inOutPose.rPos;
-    Vec3 rSprRot = inOutPose.rRot;
-    Vec3 lSprPos = inOutPose.lPos;
-    Vec3 lSprRot = inOutPose.lRot;
-    Vec3 rSprPole = inOutPose.rPole;
-    Vec3 lSprPole = inOutPose.lPole;
-    Vec3 sprTorso{0.14f, 0.0f, -strafeInput * 0.09f};
-    float rClavE = 0.0f, rClavP = 0.0f, lClavE = 0.0f, lClavP = 0.0f;
-    float slideY = 0.0f;
+    // ---- STAGE 1: BESPOKE WALK / JOG / RUN CHOREOGRAPHY (ALL 9 ARCHETYPES!) ----
+    Vec3 wRPos = mp.walkRPos;
+    Vec3 wRRot = mp.walkRRot;
+    Vec3 wLPos = mp.walkLPos;
+    Vec3 wLRot = mp.walkLRot;
+    Vec3 wRPole = mp.idleRPole;
+    Vec3 wLPole = mp.idleLPole;
+    Vec3 wTorso{mp.walkTorsoPitch * paceScale, mp.walkTorsoYaw, -strafeInput * 0.045f};
+    float wRClavE = 0.0f, wRClavP = 0.0f, wLClavE = 0.0f, wLClavP = 0.0f;
 
     switch (arch) {
         case ChoreoArchetype::Katana: {
-            // Low-trail samurai dash: blade swept sleekly back-right along flank, both hands locked on tsuka!
-            float bounce = (-0.5f * c2 - 0.5f) * 0.030f;
-            float sway   = s1 * 0.038f;
-            rSprPos  = {0.34f + sway * 0.6f, -0.43f + bounce, 0.44f - s2 * 0.018f};
-            rSprRot  = {-0.38f + c2 * 0.05f, -0.78f + s1 * 0.07f, -0.58f - s1 * 0.06f};
-            lSprPos  = {0.16f + sway * 0.5f, -0.48f + bounce, 0.39f};
-            lSprRot  = {0.12f, 0.44f, -0.26f};
-            rSprPole = {0.96f, -0.45f, -0.52f};
-            lSprPole = {-0.62f, -0.78f, -0.30f};
-            sprTorso = {0.17f + c2 * 0.018f, -0.10f + s1 * 0.05f, -strafeInput * 0.09f + 0.03f};
-            rClavE   = -0.05f;
-            rClavP   = -0.10f;
-            lClavP   =  0.14f;
+            // Composed gliding Chudan samurai march: disciplined suriashi glide, minimal bounce!
+            float sway = s1 * mp.walkSwayAmp * paceScale;
+            float bob  = bob2 * mp.walkBobAmp * paceScale;
+            wRPos  += Vec3{sway, bob, s2 * 0.006f * paceScale};
+            wRRot  += Vec3{c2Lag * 0.016f * paceScale, s1Lag * 0.022f * paceScale, -s1 * 0.022f * paceScale};
+            wLPos  += Vec3{sway * 0.85f, bob * 0.90f, s2 * 0.005f * paceScale};
+            wTorso += Vec3{c2 * 0.006f * paceScale, s1 * 0.024f * paceScale, -s1 * 0.010f * paceScale};
             break;
         }
         case ChoreoArchetype::ShortBlade: {
-            // Agile shinobi flank sprint: dagger tucked low-back right, free left arm counter-pumping hard!
-            float pump = s1 * 0.115f;
-            float bob  = (-0.5f * c2 - 0.5f) * 0.026f;
-            rSprPos  = {0.42f + s1 * 0.024f, -0.46f + bob, 0.36f - pump * 0.30f};
-            rSprRot  = {-0.54f + c2 * 0.05f, -0.62f, -0.68f - s1 * 0.08f};
-            lSprPos  = {-0.30f + c1 * 0.02f, -0.42f + std::max(0.0f, pump) * 0.55f + bob, 0.42f + pump};
-            lSprRot  = {0.58f + pump * 1.3f, 0.24f, -0.22f};
-            rSprPole = {0.96f, -0.40f, -0.56f};
-            lSprPole = {-0.88f, -0.60f, -0.48f};
-            sprTorso = {0.19f, -0.06f + s1 * 0.07f, -strafeInput * 0.10f};
-            lClavP   = std::max(-0.14f, pump * 1.1f);
+            // Crouched prowling shinobi stalk: low center of gravity, silent snappy counter-stride!
+            float pump = s1 * 0.042f * paceScale;
+            float bob  = bob2 * mp.walkBobAmp * paceScale;
+            wRPos  += Vec3{s1 * mp.walkSwayAmp * paceScale, bob, -pump * 0.30f};
+            wRRot  += Vec3{c2 * 0.024f * paceScale, s1 * 0.032f * paceScale, -s1 * 0.036f * paceScale};
+            wLPos  += Vec3{-s1 * 0.012f * paceScale, bob + std::max(0.0f, pump) * 0.32f, pump};
+            wLRot  += Vec3{pump * 1.40f, 0.0f, -s1 * 0.04f * paceScale};
+            wTorso += Vec3{c2 * 0.010f * paceScale, s1 * 0.042f * paceScale, -s1 * 0.020f * paceScale};
+            wLClavP = pump * 0.65f;
             break;
         }
         case ChoreoArchetype::Sabre: {
-            // Trailing flank duelist run: curved blade swept outward-back, buoyant off-hand counter-pump!
-            float pump = s1 * 0.105f;
-            float bob  = (-0.5f * c2 - 0.5f) * 0.028f;
-            rSprPos  = {0.43f + s1 * 0.032f, -0.41f + bob, 0.42f - pump * 0.28f};
-            rSprRot  = {-0.46f + c2 * 0.06f, -0.72f + s1 * 0.06f, -0.74f - s1 * 0.07f};
-            lSprPos  = {-0.32f, -0.40f + std::max(0.0f, pump) * 0.50f + bob, 0.42f + pump};
-            lSprRot  = {0.52f + pump * 1.2f, 0.26f, -0.26f};
-            rSprPole = {0.94f, -0.48f, -0.50f};
-            lSprPole = {-0.90f, -0.58f, -0.46f};
-            sprTorso = {0.16f, -0.08f + s1 * 0.065f, -strafeInput * 0.10f};
-            lClavP   = pump * 0.9f;
+            // Upright swashbuckling duelist stride: buoyant figure-8 sway & graceful off-hand counterbalance!
+            float pump = s1 * 0.048f * paceScale;
+            float bob  = bob2 * mp.walkBobAmp * paceScale;
+            wRPos  += Vec3{s1 * mp.walkSwayAmp * paceScale, bob, s2 * 0.010f * paceScale - pump * 0.22f};
+            wRRot  += Vec3{c2Lag * 0.028f * paceScale, s1Lag * 0.038f * paceScale, -s1Lag * 0.046f * paceScale};
+            wLPos  += Vec3{-s1 * 0.018f * paceScale, bob * 0.85f + std::max(0.0f, pump) * 0.38f, pump};
+            wLRot  += Vec3{pump * 1.35f, s1 * 0.05f * paceScale, -s1 * 0.05f * paceScale};
+            wTorso += Vec3{c2 * 0.008f * paceScale, s1 * 0.040f * paceScale, -s1 * 0.018f * paceScale};
+            wLClavP = pump * 0.60f;
             break;
         }
         case ChoreoArchetype::Heavy: {
-            // Thunderous 2H shoulder/hip charge: massive stride thud, heavy blade braced diagonally across chest/right!
-            float thud = (-0.5f * c2 - 0.5f) * 0.052f; // heavy footfall compression!
-            float sway = s1 * 0.055f;
-            rSprPos  = {0.18f + sway * 0.65f, -0.34f + thud, 0.36f + s2 * 0.016f};
-            rSprRot  = {-0.18f + c2 * 0.06f, -0.48f + s1 * 0.07f, -0.78f - s1 * 0.07f};
-            lSprPos  = {-0.04f + sway * 0.9f, -0.46f + thud, 0.48f};
-            lSprRot  = {0.24f, 0.50f, -0.34f};
-            rSprPole = {0.96f, -0.48f, -0.38f};
-            lSprPole = {-0.84f, -0.66f, -0.28f};
-            sprTorso = {0.21f + c2 * 0.028f, s1 * 0.075f, -strafeInput * 0.08f - s1 * 0.045f};
-            rClavE   = 0.10f;
-            rClavP   = 0.08f;
-            lClavE   = 0.06f;
-            lClavP   = 0.14f;
+            // Iconic Vom Tag over-right-shoulder lumbering march: heavy delayed lag=0.52 footfall rock!
+            float sway = s1Lag * mp.walkSwayAmp * paceScale;
+            float thud = bob2Lag * mp.walkBobAmp * paceScale;
+            float shoulderRock = c2Lag * 0.068f * paceScale; // unmistakable heavy greatsword shoulder rock!
+            wRPos  += Vec3{sway, thud + std::max(0.0f, -s2Lag) * 0.006f * paceScale, s2Lag * 0.010f * paceScale};
+            wRRot  += Vec3{shoulderRock, s1Lag * 0.042f * paceScale, -s1Lag * 0.055f * paceScale};
+            wLPos  += Vec3{sway * 0.85f, thud * 0.92f, s2Lag * 0.008f * paceScale};
+            wTorso += Vec3{c2Lag * 0.018f * paceScale, s1 * 0.055f * paceScale, -s1 * 0.038f * paceScale};
+            wRClavE = 0.06f * paceScale + c2Lag * 0.035f * paceScale;
+            wLClavE = 0.03f * paceScale;
             break;
         }
         case ChoreoArchetype::Hacker2H: {
-            // Aggressive two-handed chest-cradle Paladin/Cleaver charge!
-            float thud = (-0.5f * c2 - 0.5f) * 0.042f;
-            float sway = s1 * 0.046f;
-            rSprPos  = {0.18f + sway, -0.35f + thud, 0.54f + s2 * 0.018f};
-            rSprRot  = {-0.18f + c2 * 0.06f, -0.66f + s1 * 0.07f, 0.72f + s1 * 0.06f};
-            lSprPos  = {-0.14f + sway * 0.85f, -0.44f + thud, 0.50f};
-            lSprRot  = {0.20f, 0.54f, -0.36f};
-            rSprPole = {0.88f, -0.58f, -0.32f};
-            lSprPole = {-0.84f, -0.64f, -0.26f};
-            sprTorso = {0.18f + c2 * 0.022f, 0.06f + s1 * 0.06f, -strafeInput * 0.085f - s1 * 0.032f};
-            rClavP   = 0.12f;
-            lClavP   = 0.12f;
+            // Intimidating upright paladin march: heavy authoritative stride & delayed cleaver-head nod!
+            float sway = s1Lag * mp.walkSwayAmp * paceScale;
+            float bob  = bob2Lag * mp.walkBobAmp * paceScale;
+            wRPos  += Vec3{sway, bob, s2Lag * 0.009f * paceScale};
+            wRRot  += Vec3{c2Lag * 0.048f * paceScale, s1Lag * 0.036f * paceScale, -s1Lag * 0.042f * paceScale};
+            wLPos  += Vec3{sway * 0.88f, bob * 0.92f, s2Lag * 0.008f * paceScale};
+            wTorso += Vec3{c2Lag * 0.014f * paceScale, s1 * 0.044f * paceScale, -s1 * 0.028f * paceScale};
+            wRClavE = 0.04f * paceScale;
             break;
         }
         case ChoreoArchetype::Hacker1H: {
-            // Brutal 1H cleaver hip-cradle battle run with tight off-hand chest pump
-            float pump = s1 * 0.095f;
-            float bob  = (-0.5f * c2 - 0.5f) * 0.034f;
-            rSprPos  = {0.34f + s1 * 0.035f, -0.40f + bob, 0.48f - pump * 0.25f};
-            rSprRot  = {-0.26f + c2 * 0.06f, -0.58f, 0.44f - s1 * 0.06f};
-            lSprPos  = {-0.28f, -0.40f + std::max(0.0f, pump) * 0.45f + bob, 0.42f + pump};
-            lSprRot  = {0.50f + pump * 1.1f, 0.30f, -0.24f};
-            rSprPole = {0.92f, -0.54f, -0.42f};
-            lSprPole = {-0.88f, -0.58f, -0.44f};
-            sprTorso = {0.17f, s1 * 0.065f, -strafeInput * 0.09f};
-            lClavP   = pump * 0.85f;
+            // Choppy hatchet-brawler swagger: punchy asymmetric wrist nod + loose brawler off-hand!
+            float pump = s1 * 0.046f * paceScale;
+            float bob  = bob2 * mp.walkBobAmp * paceScale;
+            float chopBounce = (-0.5f * c2Lag - 0.5f) * 0.056f * paceScale;
+            wRPos  += Vec3{s1 * mp.walkSwayAmp * paceScale, bob, -pump * 0.32f};
+            wRRot  += Vec3{chopBounce, s1Lag * 0.042f * paceScale, -s1Lag * 0.052f * paceScale};
+            wLPos  += Vec3{-s1 * 0.015f * paceScale, bob + std::max(0.0f, pump) * 0.35f, pump};
+            wLRot  += Vec3{pump * 1.45f, 0.0f, -s1 * 0.04f * paceScale};
+            wTorso += Vec3{c2 * 0.012f * paceScale, s1 * 0.046f * paceScale, -s1 * 0.026f * paceScale};
+            wLClavP = pump * 0.65f;
             break;
         }
         case ChoreoArchetype::Polearm: {
-            // Iconic low horizontal lancer charge! Long shaft couched at right hip, tip gleaming forward-left!
-            float bob  = (-0.5f * c2 - 0.5f) * 0.034f;
-            float sway = s1 * 0.036f;
-            rSprPos  = {0.35f + sway * 0.7f, -0.43f + bob, 0.38f + s2 * 0.016f};
-            rSprRot  = {-1.08f + c2 * 0.05f, 0.18f + s1 * 0.05f, 0.28f - s1 * 0.04f};
-            lSprPos  = {-0.08f + sway * 0.5f, -0.34f + bob, 0.68f + s2 * 0.014f};
-            lSprRot  = {0.22f, 0.42f, -0.30f};
-            rSprPole = {0.88f, -0.62f, -0.54f};
-            lSprPole = {-0.76f, -0.68f, -0.18f};
-            sprTorso = {0.19f + c2 * 0.020f, -0.12f + s1 * 0.045f, -strafeInput * 0.08f};
-            rClavP   = -0.10f;
-            lClavP   =  0.22f;
-            slideY   =  0.85f; // Left hand slides forward along the shaft to couch the polearm!
+            // Sentinel spearman/monk march: measured disciplined vertical spear cadence, crosshair clear!
+            float sway = s1Lag * mp.walkSwayAmp * paceScale;
+            float bob  = bob2Lag * mp.walkBobAmp * paceScale;
+            wRPos  += Vec3{sway, bob, s2Lag * 0.010f * paceScale};
+            wRRot  += Vec3{c2Lag * 0.032f * paceScale, s1Lag * 0.024f * paceScale, -s1Lag * 0.026f * paceScale};
+            wLPos  += Vec3{sway * 0.72f, bob * 0.85f, s2Lag * 0.008f * paceScale};
+            wTorso += Vec3{c2 * 0.010f * paceScale, s1 * 0.032f * paceScale, -s1 * 0.018f * paceScale};
             break;
         }
         case ChoreoArchetype::Blunt: {
-            // Scrappy brawler club run: baton carried low-right with swagger, off-hand fist pumping
-            float pump = s1 * 0.105f;
-            float bob  = (-0.5f * c2 - 0.5f) * 0.034f;
-            rSprPos  = {0.37f + s1 * 0.034f, -0.42f + bob, 0.44f - pump * 0.35f};
-            rSprRot  = {-0.30f + c2 * 0.06f, -0.48f, -0.42f - s1 * 0.08f};
-            lSprPos  = {-0.29f, -0.38f + std::max(0.0f, pump) * 0.50f + bob, 0.42f + pump};
-            lSprRot  = {0.56f + pump * 1.2f, 0.28f, -0.24f};
-            rSprPole = {0.92f, -0.52f, -0.44f};
-            lSprPole = {-0.88f, -0.56f, -0.42f};
-            sprTorso = {0.16f, s1 * 0.07f, -strafeInput * 0.09f};
-            lClavP   = pump * 0.9f;
+            // Cocky street-enforcer shoulder-propped club swagger: rhythmic club bounce on every stride!
+            float pump = s1 * 0.046f * paceScale;
+            float bob  = bob2 * mp.walkBobAmp * paceScale;
+            float clubBounce = std::sin(walkPhase * 2.0f - mp.walkPhaseLag) * 0.072f * paceScale;
+            wRPos  += Vec3{s1Lag * mp.walkSwayAmp * paceScale, bob + std::max(0.0f, s2Lag) * 0.010f * paceScale, -pump * 0.25f};
+            wRRot  += Vec3{clubBounce, s1Lag * 0.038f * paceScale, -0.048f * s1Lag * paceScale + c2Lag * 0.028f * paceScale};
+            wLPos  += Vec3{-s1 * 0.016f * paceScale, bob + std::max(0.0f, pump) * 0.36f, pump};
+            wLRot  += Vec3{pump * 1.40f, 0.0f, -s1 * 0.04f * paceScale};
+            wTorso += Vec3{c2 * 0.012f * paceScale, s1 * 0.050f * paceScale, -s1 * 0.032f * paceScale};
+            wRClavE = 0.04f * paceScale;
+            wLClavP = pump * 0.65f;
             break;
         }
         case ChoreoArchetype::Unarmed:
         default: {
-            // Pure athletic runner pump: rhythmic opposing arms driving forward & back!
-            float pump = s1 * 0.130f;
-            float bob  = (-0.5f * c2 - 0.5f) * 0.030f;
-            rSprPos  = {0.29f, -0.43f + std::max(0.0f, -pump) * 0.55f + bob, 0.40f - pump};
-            rSprRot  = {0.54f - pump * 1.35f, -0.20f, 0.22f};
-            lSprPos  = {-0.29f, -0.43f + std::max(0.0f, pump) * 0.55f + bob, 0.40f + pump};
-            lSprRot  = {0.54f + pump * 1.35f, 0.20f, -0.22f};
-            rSprPole = {0.88f, -0.60f, -0.48f};
-            lSprPole = {-0.88f, -0.60f, -0.48f};
-            sprTorso = {0.16f, s1 * 0.085f, -strafeInput * 0.095f};
-            rClavP   = -pump * 0.9f;
-            lClavP   =  pump * 0.9f;
+            // Relaxed low alternating stride walk: natural counter-swinging arms & soft torso twist!
+            float pump = s1 * 0.040f * paceScale;
+            float bob  = bob2 * mp.walkBobAmp * paceScale;
+            wRPos  += Vec3{c1 * 0.008f * paceScale, bob + std::max(0.0f, -pump) * 0.25f, -pump};
+            wRRot  += Vec3{-pump * 1.80f, 0.0f, -s1 * 0.03f * paceScale};
+            wLPos  += Vec3{-c1 * 0.008f * paceScale, bob + std::max(0.0f,  pump) * 0.25f,  pump};
+            wLRot  += Vec3{ pump * 1.80f, 0.0f,  s1 * 0.03f * paceScale};
+            wTorso += Vec3{c2 * 0.008f * paceScale, s1 * 0.045f * paceScale, -s1 * 0.016f * paceScale};
+            wRClavP = -pump * 0.55f;
+            wLClavP =  pump * 0.55f;
             break;
         }
     }
 
-    inOutPose.rPos       = LerpV(inOutPose.rPos,       rSprPos,  sprintW);
-    inOutPose.rRot       = LerpV(inOutPose.rRot,       rSprRot,  sprintW);
-    inOutPose.lPos       = LerpV(inOutPose.lPos,       lSprPos,  sprintW);
-    inOutPose.lRot       = LerpV(inOutPose.lRot,       lSprRot,  sprintW);
-    inOutPose.rPole      = LerpV(inOutPose.rPole,      rSprPole, sprintW);
-    inOutPose.lPole      = LerpV(inOutPose.lPole,      lSprPole, sprintW);
-    inOutPose.torsoEuler = LerpV(inOutPose.torsoEuler, sprTorso, sprintW);
-    inOutPose.rClavElev  = LerpF(inOutPose.rClavElev,  rClavE,   sprintW);
-    inOutPose.rClavPro   = LerpF(inOutPose.rClavPro,   rClavP,   sprintW);
-    inOutPose.lClavElev  = LerpF(inOutPose.lClavElev,  lClavE,   sprintW);
-    inOutPose.lClavPro   = LerpF(inOutPose.lClavPro,   lClavP,   sprintW);
-    inOutPose.leftHandSlideY = LerpF(inOutPose.leftHandSlideY, slideY, sprintW);
+    // Subtle run-tier forward lean hint when running briskly (locoSpeed 0.60 -> 0.82) before full sprint!
+    const float runHint = SmootherStep(0.55f, 0.90f, locoSpeed) * 0.16f * (1.0f - sprintW);
+    if (runHint > 0.005f) {
+        wRPos  = LerpV(wRPos,  mp.sprintRPos,  runHint);
+        wRRot  = LerpV(wRRot,  mp.sprintRRot,  runHint);
+        wLPos  = LerpV(wLPos,  mp.sprintLPos,  runHint);
+        wLRot  = LerpV(wLRot,  mp.sprintLRot,  runHint);
+        wRPole = LerpV(wRPole, mp.sprintRPole, runHint);
+        wLPole = LerpV(wLPole, mp.sprintLPole, runHint);
+        wTorso.x = LerpF(wTorso.x, mp.sprintTorsoPitch, runHint);
+    }
+
+    inOutPose.rPos       = LerpV(inOutPose.rPos,       wRPos,  walkPoseW);
+    inOutPose.rRot       = LerpV(inOutPose.rRot,       wRRot,  walkPoseW);
+    inOutPose.lPos       = LerpV(inOutPose.lPos,       wLPos,  walkPoseW);
+    inOutPose.lRot       = LerpV(inOutPose.lRot,       wLRot,  walkPoseW);
+    inOutPose.rPole      = LerpV(inOutPose.rPole,      wRPole, walkPoseW);
+    inOutPose.lPole      = LerpV(inOutPose.lPole,      wLPole, walkPoseW);
+    inOutPose.torsoEuler = LerpV(inOutPose.torsoEuler, wTorso, walkW);
+    inOutPose.rClavElev  = LerpF(inOutPose.rClavElev,  wRClavE, walkW);
+    inOutPose.rClavPro   = LerpF(inOutPose.rClavPro,   wRClavP, walkW);
+    inOutPose.lClavElev  = LerpF(inOutPose.lClavElev,  wLClavE, walkW);
+    inOutPose.lClavPro   = LerpF(inOutPose.lClavPro,   wLClavP, walkW);
+
+    // ---- STAGE 2: BESPOKE SPRINT CARRY & HIGH-ENERGY STRIDE DYNAMICS ----
+    if (sprintW > 0.005f) {
+        Vec3 rSprPos  = mp.sprintRPos;
+        Vec3 rSprRot  = mp.sprintRRot;
+        Vec3 lSprPos  = mp.sprintLPos;
+        Vec3 lSprRot  = mp.sprintLRot;
+        Vec3 rSprPole = mp.sprintRPole;
+        Vec3 lSprPole = mp.sprintLPole;
+        Vec3 sprTorso{mp.sprintTorsoPitch, mp.sprintTorsoYaw, -strafeInput * 0.085f};
+        float rClavE = 0.0f, rClavP = 0.0f, lClavE = 0.0f, lClavP = 0.0f;
+        float slideY = mp.sprintSlideY;
+
+        switch (arch) {
+            case ChoreoArchetype::Katana: {
+                // Sleek low-right Waki-gamae samurai dash (rRot.z ~= -0.80, center clear, both hands locked on tsuka!)
+                float bounce = bob2 * mp.sprintBobAmp;
+                float sway   = s1 * mp.sprintSwayAmp;
+                rSprPos  += Vec3{sway * 0.75f, bounce, -s2 * 0.012f};
+                rSprRot  += Vec3{c2Lag * 0.042f, s1Lag * 0.055f, -s1 * 0.048f};
+                lSprPos  += Vec3{sway * 0.65f, bounce, -s2 * 0.010f};
+                sprTorso += Vec3{c2 * 0.014f, s1 * 0.045f, 0.025f - s1 * 0.018f};
+                rClavE   = -0.04f;
+                rClavP   = -0.08f;
+                lClavP   =  0.14f;
+                break;
+            }
+            case ChoreoArchetype::ShortBlade: {
+                // Explosive tight low-right flank ninja dash with sharp free left-arm counter-pump!
+                float pump = s1 * 0.092f;
+                float bob  = bob2 * mp.sprintBobAmp;
+                rSprPos  += Vec3{s1 * mp.sprintSwayAmp * 0.80f, bob, -pump * 0.28f};
+                rSprRot  += Vec3{c2 * 0.045f, s1 * 0.050f, -s1 * 0.065f};
+                lSprPos  += Vec3{c1 * 0.018f, bob + std::max(0.0f, pump) * 0.52f, pump};
+                lSprRot  += Vec3{pump * 1.45f, 0.0f, -pump * 0.35f};
+                sprTorso += Vec3{c2 * 0.014f, s1 * 0.068f, -s1 * 0.024f};
+                lClavP   = std::max(-0.14f, pump * 1.05f);
+                break;
+            }
+            case ChoreoArchetype::Sabre: {
+                // Sweeping cavalry trail-run with graceful off-hand counterbalance!
+                float pump = s1 * 0.088f;
+                float bob  = bob2 * mp.sprintBobAmp;
+                rSprPos  += Vec3{s1 * mp.sprintSwayAmp * 0.85f, bob, -pump * 0.26f};
+                rSprRot  += Vec3{c2Lag * 0.052f, s1Lag * 0.058f, -s1Lag * 0.065f};
+                lSprPos  += Vec3{-s1 * 0.020f, bob + std::max(0.0f, pump) * 0.48f, pump};
+                lSprRot  += Vec3{pump * 1.30f, s1 * 0.06f, -pump * 0.30f};
+                sprTorso += Vec3{c2 * 0.014f, s1 * 0.062f, -s1 * 0.024f};
+                lClavP   = pump * 0.88f;
+                break;
+            }
+            case ChoreoArchetype::Heavy: {
+                // Thunderous low-right two-handed momentum haul (rPos.x >= 0.24, rRot.z ~= -0.92, blade far right!)
+                float thud = bob2Lag * mp.sprintBobAmp;
+                float sway = s1Lag * mp.sprintSwayAmp;
+                rSprPos  += Vec3{sway * 0.85f, thud, s2Lag * 0.014f};
+                rSprRot  += Vec3{c2Lag * 0.065f, s1Lag * 0.065f, -s1Lag * 0.065f};
+                lSprPos  += Vec3{sway * 0.85f, thud, s2Lag * 0.012f};
+                sprTorso += Vec3{c2Lag * 0.018f, s1 * 0.070f, -s1 * 0.042f};
+                rClavE   = 0.08f;
+                rClavP   = 0.06f;
+                lClavE   = 0.05f;
+                lClavP   = 0.14f;
+                break;
+            }
+            case ChoreoArchetype::Hacker2H: {
+                // Fierce lowered right-angled cleave charge (-0.84 RIGHT so cleaver NEVER crosses crosshair!)
+                float thud = bob2Lag * mp.sprintBobAmp;
+                float sway = s1Lag * mp.sprintSwayAmp;
+                rSprPos  += Vec3{sway * 0.85f, thud, s2Lag * 0.014f};
+                rSprRot  += Vec3{c2Lag * 0.056f, s1Lag * 0.060f, -s1Lag * 0.058f};
+                lSprPos  += Vec3{sway * 0.82f, thud, s2Lag * 0.012f};
+                sprTorso += Vec3{c2Lag * 0.016f, s1 * 0.058f, -s1 * 0.032f};
+                rClavP   = 0.10f;
+                lClavP   = 0.12f;
+                break;
+            }
+            case ChoreoArchetype::Hacker1H: {
+                // Vicious 1H raider sprint (-0.62 RIGHT!) with punching off-hand pump
+                float pump = s1 * 0.084f;
+                float bob  = bob2 * mp.sprintBobAmp;
+                rSprPos  += Vec3{s1 * mp.sprintSwayAmp * 0.85f, bob, -pump * 0.24f};
+                rSprRot  += Vec3{c2Lag * 0.055f, s1Lag * 0.052f, -s1Lag * 0.060f};
+                lSprPos  += Vec3{-s1 * 0.016f, bob + std::max(0.0f, pump) * 0.45f, pump};
+                lSprRot  += Vec3{pump * 1.25f, 0.0f, -pump * 0.28f};
+                sprTorso += Vec3{c2 * 0.015f, s1 * 0.062f, -s1 * 0.026f};
+                lClavP   = pump * 0.82f;
+                break;
+            }
+            case ChoreoArchetype::Polearm: {
+                // Low-right/diagonal couched spearman dash (rPos={0.29,-0.37,0.27}, rRot={-0.48,-0.34,+0.62}, slideY=+0.25f)
+                float bob  = bob2Lag * mp.sprintBobAmp;
+                float sway = s1Lag * mp.sprintSwayAmp;
+                rSprPos  += Vec3{sway * 0.80f, bob, s2Lag * 0.012f};
+                rSprRot  += Vec3{c2Lag * 0.044f, s1Lag * 0.038f, -s1Lag * 0.036f};
+                lSprPos  += Vec3{sway * 0.55f, bob * 0.90f, s2Lag * 0.012f};
+                sprTorso += Vec3{c2 * 0.015f, s1 * 0.042f, -s1 * 0.022f};
+                rClavP   = -0.06f;
+                lClavP   =  0.18f;
+                break;
+            }
+            case ChoreoArchetype::Blunt: {
+                // Heavy bruiser brawler run: aggressive pumping left fist + hefty club swing!
+                float pump = s1 * 0.088f;
+                float bob  = bob2 * mp.sprintBobAmp;
+                rSprPos  += Vec3{s1Lag * mp.sprintSwayAmp * 0.85f, bob, -pump * 0.28f};
+                rSprRot  += Vec3{c2Lag * 0.060f, s1Lag * 0.054f, -s1Lag * 0.068f};
+                lSprPos  += Vec3{-s1 * 0.016f, bob + std::max(0.0f, pump) * 0.48f, pump};
+                lSprRot  += Vec3{pump * 1.32f, 0.0f, -pump * 0.28f};
+                sprTorso += Vec3{c2 * 0.016f, s1 * 0.066f, -s1 * 0.028f};
+                lClavP   = pump * 0.85f;
+                break;
+            }
+            case ChoreoArchetype::Unarmed:
+            default: {
+                // Crisp athletic 90-deg-elbow sprinter piston pump!
+                float pump = s1 * 0.068f;
+                float bob  = bob2 * mp.sprintBobAmp;
+                rSprPos  += Vec3{c1 * 0.012f, bob + std::max(0.0f, -pump) * 0.48f, -pump};
+                rSprRot  += Vec3{-pump * 2.10f, 0.0f, -s1 * 0.05f};
+                lSprPos  += Vec3{-c1 * 0.012f, bob + std::max(0.0f,  pump) * 0.48f,  pump};
+                lSprRot  += Vec3{ pump * 2.10f, 0.0f,  s1 * 0.05f};
+                sprTorso += Vec3{c2 * 0.015f, s1 * 0.082f, -s1 * 0.028f};
+                rClavP   = -pump * 1.15f;
+                lClavP   =  pump * 1.15f;
+                break;
+            }
+        }
+
+        inOutPose.rPos       = LerpV(inOutPose.rPos,       rSprPos,  sprintW);
+        inOutPose.rRot       = LerpV(inOutPose.rRot,       rSprRot,  sprintW);
+        inOutPose.lPos       = LerpV(inOutPose.lPos,       lSprPos,  sprintW);
+        inOutPose.lRot       = LerpV(inOutPose.lRot,       lSprRot,  sprintW);
+        inOutPose.rPole      = LerpV(inOutPose.rPole,      rSprPole, sprintW);
+        inOutPose.lPole      = LerpV(inOutPose.lPole,      lSprPole, sprintW);
+        inOutPose.torsoEuler = LerpV(inOutPose.torsoEuler, sprTorso, sprintW);
+        inOutPose.rClavElev  = LerpF(inOutPose.rClavElev,  rClavE,   sprintW);
+        inOutPose.rClavPro   = LerpF(inOutPose.rClavPro,   rClavP,   sprintW);
+        inOutPose.lClavElev  = LerpF(inOutPose.lClavElev,  lClavE,   sprintW);
+        inOutPose.lClavPro   = LerpF(inOutPose.lClavPro,   lClavP,   sprintW);
+        inOutPose.leftHandOnWeaponWeight = LerpF(twoHanded ? 1.0f : 0.0f, mp.sprintLeftOnWeapon, sprintW);
+        inOutPose.leftHandSlideY         = LerpF(inOutPose.leftHandSlideY, slideY, sprintW);
+    }
+
+    // Strict 1P-safe locomotion envelope (keeps chest clear, wrists ergonomic, & Heavy blade far right!)
+    inOutPose.torsoEuler.x = std::min(inOutPose.torsoEuler.x, 0.18f);
+    inOutPose.rPos.x = std::clamp(inOutPose.rPos.x, 0.16f, 0.36f);
+    if (arch == ChoreoArchetype::Heavy && sprintW > 0.50f) {
+        inOutPose.rPos.x = std::max(inOutPose.rPos.x, 0.24f);
+    }
+    inOutPose.rPos.y = std::clamp(inOutPose.rPos.y, -0.44f, -0.14f);
+    inOutPose.rPos.z = std::clamp(inOutPose.rPos.z,  0.26f,  0.44f);
 
     SanitizePose(inOutPose);
 }
@@ -2333,7 +2455,7 @@ void EvalHeavyChargePose(
             break;
         case ChoreoArchetype::Polearm:
             // Sliding-shaft pool-cue spear thrust chamber (left hand braced forward, right hand cocked back!)
-            cRPos  = {0.34f, -0.34f, 0.28f};
+            cRPos  = {0.42f, -0.24f, 0.16f};
             cRRot  = {-1.32f, -0.10f, 0.08f};
             cLPos  = {-0.06f, -0.24f, 0.62f};
             cLRot  = {-0.40f,  0.46f, -0.30f};

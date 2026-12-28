@@ -131,6 +131,51 @@ Quat RateLimitQuatStep(const Quat& prevQ, const Quat& targetQ, float maxRad) {
     }
     return targetQ;
 }
+
+// Exact 1-pass closed-form bone placement matching Kenshi's custom OldBone::updateFromParentImpl
+// (OgreMain_x64.dll+0x1E20E0): mDerivedPos = pPos + pOri * (pScale.y * mBonePositionalSize * mPosition).
+// Eliminates the 38.4% undershoot of OldNode::translate(TS_WORLD) on non-uniformly scaled bones!
+void SetOldBoneDerivedPosition(const OgreBridge& ogre, void* bone, const Vec3& desiredSkelPos) {
+    if (!IsValidPtr(bone) || !desiredSkelPos.IsFinite()) return;
+    void* parent = ogre.OldNodeGetParent(bone);
+    if (!IsValidPtr(parent)) {
+        ogre.OldNodeSetPosition(bone, desiredSkelPos);
+        ogre.OldNodeNeedUpdate(bone, true);
+        return;
+    }
+    Vec3 pPos = ogre.OldNodeGetDerivedPosition(parent);
+    Quat pOri = ogre.OldNodeGetDerivedOrientation(parent);
+    float py  = ogre.OldNodeGetDerivedScale(parent).y;
+    if (!std::isfinite(py) || std::fabs(py) < 0.05f) py = 1.0f;
+    Vec3 posSz = ogre.OldBoneGetPositionalSize(bone);
+    float px = (std::isfinite(posSz.x) && std::fabs(posSz.x) > 0.05f) ? posSz.x : 1.0f;
+    float qy = (std::isfinite(posSz.y) && std::fabs(posSz.y) > 0.05f) ? posSz.y : 1.0f;
+    float pz = (std::isfinite(posSz.z) && std::fabs(posSz.z) > 0.05f) ? posSz.z : 1.0f;
+    Vec3 local = pOri.Inverse().Rotate(desiredSkelPos - pPos);
+    local.x /= (py * px);
+    local.y /= (py * qy);
+    local.z /= (py * pz);
+    if (local.IsFinite()) {
+        ogre.OldNodeSetPosition(bone, local);
+        ogre.OldNodeNeedUpdate(bone, true);
+    }
+}
+
+// Exact binary-verified palm-core grip pocket from human_male.mesh & human_female.mesh
+// (+X = wrist->fingertips, +Y = thumb [R] / pinky [L], -Z = palm pocket / curled fingers)
+Vec3 ComputeRightPalmLocal(const Vec3& handDerivedScale) {
+    float sx = std::clamp(std::fabs(handDerivedScale.x), 0.50f, 2.60f);
+    float sy = std::clamp(std::fabs(handDerivedScale.y), 0.50f, 2.60f);
+    float sz = std::clamp(std::fabs(handDerivedScale.z), 0.50f, 2.60f);
+    return {0.96f * sx, -0.08f * sy, -0.22f * sz};
+}
+
+Vec3 ComputeLeftPalmLocal(const Vec3& handDerivedScale) {
+    float sx = std::clamp(std::fabs(handDerivedScale.x), 0.50f, 2.60f);
+    float sy = std::clamp(std::fabs(handDerivedScale.y), 0.50f, 2.60f);
+    float sz = std::clamp(std::fabs(handDerivedScale.z), 0.50f, 2.60f);
+    return {0.96f * sx, +0.08f * sy, -0.24f * sz};
+}
 } // namespace
 
 static FirstPersonViewmodel g_fpVm;
@@ -196,6 +241,8 @@ void FirstPersonViewmodel::HideHeadGearOnly(void* anim, bool hide) {
     void* sn = ReadField<void*>(anim, ANIM_SCENENODE_OFF, nullptr);
     if (IsValidPtr(sn)) targetSceneNode_ = sn;
     handsMesh_ = nullptr;
+    leftArmStump_ = false;
+    rightArmStump_ = false;
 
     // Walk AppearanceHuman worn-item map and hide ONLY neck-up items (hair, beard, hats, helmets, eyes, masks!)
     // while keeping ALL body armor, shirts, sleeves, pants, boots, gloves, and weapons 100% VISIBLE!
@@ -227,6 +274,10 @@ void FirstPersonViewmodel::HideHeadGearOnly(void* anim, bool hide) {
         }
 
         bool isHeadGear = !IsBodyOrWeaponSlotKey(key) && (IsHeadSlotKey(key) || IsHeadSlotKey(gdName));
+        if (ContainsI(gdName, "stump")) {
+            if (ContainsI(gdName, "left") && ContainsI(gdName, "arm"))  leftArmStump_ = true;
+            if (ContainsI(gdName, "right") && ContainsI(gdName, "arm")) rightArmStump_ = true;
+        }
 
         if (!gearLoggedOnce_) {
             LogInfo("[RIG] WornGear[%zu]: key=\"%s\" item=\"%s\" mesh=%p -> %s",
@@ -305,6 +356,8 @@ void FirstPersonViewmodel::ResetOnWorldUnload() {
     pelvisBaseValid_ = false;
     pelvisTuckedThisFrame_ = false;
     propInheritScaleDisabled_ = false;
+    leftArmStump_ = false;
+    rightArmStump_ = false;
     airChestTuckBlend_ = 0.0f;
     sceneNodeYOffset_ = 0.0f;
     lastQpc_ = 0;
@@ -376,6 +429,8 @@ void FirstPersonViewmodel::RestoreAll() {
     pelvisBaseValid_ = false;
     pelvisTuckedThisFrame_ = false;
     propInheritScaleDisabled_ = false;
+    leftArmStump_ = false;
+    rightArmStump_ = false;
     airChestTuckBlend_ = 0.0f;
     sceneNodeYOffset_ = 0.0f;
     lastQpc_ = 0;
@@ -628,13 +683,15 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
     float bodyBulk = 1.0f;
     float handBulk = 1.0f;
     float heightScale = 1.0f;
+    Vec3 rHandScale{1.0f, 1.0f, 1.0f};
+    Vec3 lHandScale{1.0f, 1.0f, 1.0f};
     if (IsValidPtr(bones_.rUpperArm) && IsValidPtr(bones_.lUpperArm)) {
         Vec3 rShP = ogre.OldNodeGetDerivedPosition(bones_.rUpperArm);
         Vec3 lShP = ogre.OldNodeGetDerivedPosition(bones_.lUpperArm);
         if (rShP.IsFinite() && lShP.IsFinite()) {
             float shWidth = (rShP - lShP).Length() * charScale;
-            if (std::isfinite(shWidth) && shWidth > 1.2f && shWidth < 14.0f) {
-                bodyBulk = std::max(bodyBulk, shWidth / 3.15f);
+            if (std::isfinite(shWidth) && shWidth > 1.0f && shWidth < 14.0f) {
+                bodyBulk = shWidth / 3.15f;
             }
         }
     }
@@ -647,13 +704,18 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
     }
     if (IsValidPtr(bones_.rHand)) {
         Vec3 hs = ogre.OldNodeGetDerivedScale(bones_.rHand);
-        float maxH = std::max({std::fabs(hs.x), std::fabs(hs.y), std::fabs(hs.z)}) * charScale;
+        if (hs.IsFinite() && std::fabs(hs.x) >= 0.35f && std::fabs(hs.x) <= 3.0f) rHandScale = hs;
+        float maxH = std::max({std::fabs(rHandScale.x), std::fabs(rHandScale.y), std::fabs(rHandScale.z)}) * charScale;
         if (std::isfinite(maxH) && maxH >= 0.4f && maxH <= 3.0f) {
             handBulk = maxH;
         }
     }
-    bodyBulk = std::clamp(bodyBulk, 0.85f, 2.25f);
-    handBulk = std::clamp(handBulk, 0.80f, 2.50f);
+    if (IsValidPtr(bones_.lHand)) {
+        Vec3 lhs = ogre.OldNodeGetDerivedScale(bones_.lHand);
+        if (lhs.IsFinite() && std::fabs(lhs.x) >= 0.35f && std::fabs(lhs.x) <= 3.0f) lHandScale = lhs;
+    }
+    bodyBulk = std::clamp(bodyBulk, 0.60f, 2.25f);
+    handBulk = std::clamp(handBulk, 0.60f, 2.50f);
 
     // 1. Capture the TRUE, un-collapsed, un-tucked Bip01 Head world position for stable eye level!
     if (IsValidPtr(bones_.head)) {
@@ -661,8 +723,8 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
         Vec3 headScaled{headLocal.x * snScale.x, headLocal.y * snScale.y, headLocal.z * snScale.z};
         Vec3 headWorld = charPos + charOri.Rotate(headScaled);
         float headAboveRoot = headWorld.y - rootPos.y;
-        if (std::isfinite(headAboveRoot) && headAboveRoot > 8.0f && headAboveRoot < 60.0f) {
-            heightScale = std::clamp(headAboveRoot / 17.4f, 0.75f, 2.25f);
+        if (std::isfinite(headAboveRoot) && headAboveRoot > 6.0f && headAboveRoot < 60.0f) {
+            heightScale = std::clamp(headAboveRoot / 17.4f, 0.60f, 2.25f);
         }
         if (isNewTick) {
             cam.SetTrueHeadWorldPos(headWorld);
@@ -781,7 +843,8 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             measuredArmLen = l1 + l2;
         }
     }
-    const float M2K = isCrossbow ? 9.0f : std::clamp(measuredArmLen * 1.04f, 5.2f, 8.2f);
+    const float M2K = isCrossbow ? 9.0f : std::clamp(measuredArmLen * 1.04f, 4.4f, 8.6f);
+    const float armRatio = std::clamp(measuredArmLen / 6.09f, 0.72f, 1.30f);
     float tpWidthScale = usingFpView ? 1.0f : (isCrossbow ? 1.04f : 1.12f);
     Vec3  tpAnchorOff  = usingFpView ? Vec3{} : (isCrossbow ? Vec3{} : Vec3{0.0f, -1.1f, 0.0f});
     auto worldDirToSkel = [&](const Vec3& wd) {
@@ -823,30 +886,46 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
     // Pitch-aware shoulder-safe melee pivot: when looking steeply down (+pitch) or up (-pitch),
     // gently pull the melee hand anchor toward the shoulder line so arms NEVER collapse into the
     // shoulder when looking down (+70 deg) or hyper-extend when looking up (-70 deg)!
-    // Also normalize excess eye-above-shoulder height on extra-tall/long-necked giants so weapons
-    // sit at natural chest height instead of floating up by the chin!
+    // Also normalize eye-to-shoulder height (both tall/long-necked giants AND short/hunched Hivers)
+    // and forward-hunched head offset so weapons stay comfortably within bent-elbow reach across all races!
     Vec3 meleeAnchorSkel = anchorSkel;
     if (!isCrossbow) {
         float camP = std::clamp(cam.GetPitch(), -1.35f, 1.35f);
         float downLook = std::max(0.0f, std::sin(camP));
         float upLook   = std::max(0.0f, std::sin(-camP));
-        meleeAnchorSkel += Vec3{0.0f, -1.35f * downLook * invScale - 0.85f * upLook * invScale, 0.0f}
-                        +  fOrth * (1.25f * downLook * invScale - 0.65f * upLook * invScale);
+        meleeAnchorSkel += Vec3{0.0f, -1.35f * downLook * armRatio - 1.05f * upLook * armRatio, 0.0f}
+                        +  fOrth * (1.25f * downLook * armRatio - 0.85f * upLook * armRatio);
         if (usingFpView && IsValidPtr(bones_.rUpperArm)) {
-            float shY = ogre.OldNodeGetDerivedPosition(bones_.rUpperArm).y;
-            float eyeAboveSh = (anchorSkel.y - shY) * charScale;
-            if (std::isfinite(eyeAboveSh) && eyeAboveSh > 4.25f) {
-                float excessY = std::clamp(eyeAboveSh - 4.25f, 0.0f, 3.0f);
-                meleeAnchorSkel.y -= excessY * 0.70f * invScale;
+            Vec3 shPos = ogre.OldNodeGetDerivedPosition(bones_.rUpperArm);
+            float eyeAboveSh = anchorSkel.y - shPos.y;
+            float idealEyeAboveSh = 3.85f * armRatio;
+            if (std::isfinite(eyeAboveSh)) {
+                float deltaY = std::clamp(eyeAboveSh - idealEyeAboveSh, -1.4f, 3.0f);
+                if (deltaY > 0.35f)      meleeAnchorSkel.y -= (deltaY - 0.35f) * 0.72f;
+                else if (deltaY < -0.45f) meleeAnchorSkel.y -= (deltaY + 0.45f) * 0.55f;
+            }
+            // Hunched-posture forward head compensation: if head sits far ahead of shoulders (> 2.2u),
+            // pull melee anchor slightly back toward shoulder line so arms don't hyper-extend forward!
+            Vec3 flatFSkel{fOrth.x, 0.0f, fOrth.z};
+            if (flatFSkel.LengthSq() > 1e-4f) {
+                flatFSkel = flatFSkel.Normalized();
+                float headAhead = (anchorSkel - shPos).Dot(flatFSkel);
+                if (std::isfinite(headAhead) && headAhead > 2.25f * armRatio) {
+                    float pullBack = std::clamp(headAhead - 2.25f * armRatio, 0.0f, 2.2f);
+                    meleeAnchorSkel -= flatFSkel * (pullBack * 0.65f);
+                }
             }
         }
     }
+    // Note: M2K for melee is ALREADY in skeleton space (derived from measuredArmLen in skeleton space!),
+    // so NEVER multiply melee viewToSkelPos by invScale (fixes 1.45x over-reach on 0.72x tiny chars!).
     auto viewToSkelPos = [&](const Vec3& vp) {
         const Vec3& baseA = isCrossbow ? anchorSkel : meleeAnchorSkel;
+        const float sc = isCrossbow ? invScale : 1.0f;
         return baseA
-             + rOrth * (vp.x * M2K * tpWidthScale * invScale)
-             + uOrth * (vp.y * M2K * invScale)
-             + fOrth * (vp.z * M2K * invScale);
+             + rOrth * (vp.x * M2K * tpWidthScale * sc)
+             + uOrth * (vp.y * M2K * sc)
+             + fOrth * (vp.z * M2K * sc);
     };
     auto viewDirToSkel = [&](const Vec3& vd) {
         return (rOrth * vd.x + uOrth * vd.y + fOrth * vd.z).Normalized();
@@ -883,9 +962,9 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
     void* weaponPropBone = IsValidPtr(bones_.prop2) ? bones_.prop2 : bones_.prop1;
     Quat origPropDerivedOri = IsValidPtr(weaponPropBone) ? ogre.OldNodeGetDerivedOrientation(weaponPropBone) : Quat{};
 
-    // When carrying a body over one shoulder, yield IK on the carrying arm so the body doesn't clip!
-    bool skipRightArm = rpg.isCarrying && !rpg.carryingLeft;
-    bool skipLeftArm  = rpg.isCarrying && rpg.carryingLeft;
+    // Yield IK on carrying arm OR amputated arm stump (never contort a stump or yank 2H weapons toward one!)
+    bool skipRightArm = (rpg.isCarrying && !rpg.carryingLeft) || rightArmStump_;
+    bool skipLeftArm  = (rpg.isCarrying && rpg.carryingLeft)  || leftArmStump_;
     bool armed        = !skipRightArm && GetKenshi().IsWeaponInHands(targetChar_);
     bool driveKickLeg = pose.showJumpKickLeg && IsValidPtr(bones_.rThigh) && IsValidPtr(bones_.rCalf) && IsValidPtr(bones_.rFoot);
     bool driveSlamLeg = (!usingFpView && !driveKickLeg && pose.jumpSlamTuck > 0.02f &&
@@ -932,19 +1011,22 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
         ogre.SkeletonUpdateTransforms(skel);
     }
     if (!isStumbling && (IsValidPtr(bones_.spine1) || IsValidPtr(bones_.spine2))) {
-        float pitchScale = usingFpView ? (0.42f * (1.0f - 0.55f * airChestTuckBlend_)) : 0.28f;
+        float pitchScale = usingFpView ? (0.24f * (1.0f - 0.55f * airChestTuckBlend_)) : 0.28f;
         float coilScale  = usingFpView ? 1.00f : 1.25f;
         // Gently lean upper chest slightly back away from the 1P lens while jumping (arms remain 100% camera-locked via IK!)
         float airBackLean = usingFpView ? (-0.16f * airChestTuckBlend_) : 0.0f;
-        float totalPitch = std::clamp(cam.GetPitch() * pitchScale + pose.torsoPitch * coilScale + airBackLean, -0.62f, 0.62f);
+        float maxFwdPitch = usingFpView ? 0.30f : 0.52f;
+        float totalPitch = std::clamp(cam.GetPitch() * pitchScale + pose.torsoPitch * coilScale + airBackLean, -0.48f, maxFwdPitch);
         float totalYaw   = std::clamp(pose.torsoYaw * coilScale, -0.58f, 0.58f);
         float totalRoll  = std::clamp(pose.torsoRoll * coilScale, -0.26f, 0.26f);
 
         auto applySpine = [&](void* bone, float frac) {
             if (!IsValidPtr(bone)) return;
+            // rOrth = fOrth x uOrth = (-1,0,0): right-hand rule around rOrth requires -totalPitch
+            // so +totalPitch leans torso FORWARD (+Z) and -airBackLean leans chest BACKWARD (-Z)!
             Quat qS = Quat::FromAxisAngle(uOrth, totalYaw * frac)
                     * Quat::FromAxisAngle(fOrth, totalRoll * frac)
-                    * Quat::FromAxisAngle(rOrth, totalPitch * frac);
+                    * Quat::FromAxisAngle(rOrth, -totalPitch * frac);
             ogre.OldNodeRotateQuat(bone, qS, TS_WORLD);
             ogre.OldNodeNeedUpdate(bone, true);
         };
@@ -975,9 +1057,8 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
 
             float dropNeeded = 0.0f;
             float backNeeded = 0.0f;
-            // Gentle, bounded bulk clearance so giant shoulders stay comfortably close to the camera
-            // (preserving natural bent elbows for weapons/staffs!) while still clearing bulky pecs!
-            const float bulkTuck = std::clamp(bodyBulk, 1.0f, 1.25f);
+            // Gentle, bounded bulk clearance (supports tiny 0.70x Hivers up to 2.25x giants cleanly!)
+            const float bulkTuck = std::clamp(bodyBulk, 0.85f, 1.35f);
             const float minNeckBelowEye   = (2.40f * bulkTuck + 0.90f * airChestTuckBlend_) * invScale;
             const float minSpine2BelowEye = (3.40f * bulkTuck + 1.15f * airChestTuckBlend_) * invScale;
             const float minChestBackDist  = (1.05f * bulkTuck + 0.85f * airChestTuckBlend_) * invScale;
@@ -1015,9 +1096,9 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             backNeeded = std::clamp(std::max(backNeeded, 0.75f * airChestTuckBlend_ * invScale), 0.0f, maxBack);
 
             if (dropNeeded > 0.01f || backNeeded > 0.01f) {
+                Vec3 pelvCur = ogre.OldNodeGetDerivedPosition(bones_.pelvis);
                 Vec3 tuckDelta = Vec3{0.0f, -dropNeeded, 0.0f} - flatFSkel * backNeeded;
-                ogre.OldNodeTranslate(bones_.pelvis, tuckDelta, TS_WORLD);
-                ogre.OldNodeNeedUpdate(bones_.pelvis, true);
+                SetOldBoneDerivedPosition(ogre, bones_.pelvis, pelvCur + tuckDelta);
                 ogre.SkeletonUpdateTransforms(skel);
                 pelvisTuckedThisFrame_ = true;
             }
@@ -1034,18 +1115,68 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
         : (usingFpView
             ? Vec3{0.0f, cfg.vmHeightOffset * 0.06f, cfg.vmForwardOffset * 0.020f}
             : Vec3{0.0f, 0.0f, 0.04f});
-    float armSizeRatio  = (measuredArmLen * charScale) / 6.09f;
-    float bigHandExcess = std::clamp(std::max({handBulk - 1.06f, armSizeRatio - 1.06f, (bodyBulk - 1.12f) * 0.65f}), 0.0f, 1.15f);
+    float bigHandExcess = std::clamp(std::max({handBulk - 1.06f, armRatio - 1.06f, (bodyBulk - 1.12f) * 0.65f}), 0.0f, 1.15f);
     Vec3 bigHandNormR{};
     Vec3 bigHandNormL{};
     if (usingFpView && !isCrossbow && !armed && bigHandExcess > 0.005f) {
         float actionDamp = (GetFPAnimator().IsAnyAnimPlaying() || GetFPAnimator().IsHealingActive()) ? 0.30f : 1.0f;
         float w = bigHandExcess * actionDamp;
-        bigHandNormR = { 0.055f * w, -0.145f * w, 0.050f * w};
-        bigHandNormL = {-0.055f * w, -0.145f * w, 0.050f * w};
+        bigHandNormR = { 0.045f * w, -0.085f * w, 0.045f * w};
+        bigHandNormL = {-0.045f * w, -0.085f * w, 0.045f * w};
     }
     Vec3 rHandTarget = viewToSkelPos(pose.rightArm.pos + vmUserOff + bigHandNormR);
     Vec3 lHandTarget = viewToSkelPos(pose.leftArm.pos  + vmUserOff + bigHandNormL);
+
+    // Pre-compute exact right-hand palm offset (binary-verified on human_male & human_female meshes!)
+    // so when armed with a melee weapon, pulling the wrist back by rPalmOffset seats the weapon hilt
+    // at the exact calibrated viewport target while keeping the giant/tiny palm wrapped dead-center on it!
+    const Vec3 rPalmLocal = ComputeRightPalmLocal(rHandScale);
+    const Vec3 lPalmLocal = ComputeLeftPalmLocal(lHandScale);
+    const Vec3 rTotalRotPre = pose.rightArm.rotEuler + (armed ? pose.weaponWhipEuler : Vec3{});
+    Quat targetRPropOriPre{};
+    Quat targetRHandOriPre{};
+    if (!skipRightArm) {
+        Quat qHandBase = Quat::FromBasis(fOrth, uOrth, rOrth);
+        Quat qGripCant = isCrossbow
+            ? Quat{}
+            : (armed ? Quat::FromAxisAngle(rOrth, -0.22f)
+                     : Quat::FromAxisAngle(fOrth, -0.18f));
+        Quat qAction = isCrossbow
+            ? (Quat::FromAxisAngle(fOrth, -rTotalRotPre.z * 0.85f)
+             * Quat::FromAxisAngle(uOrth,  rTotalRotPre.y * 0.85f)
+             * Quat::FromAxisAngle(rOrth,  rTotalRotPre.x * 1.00f))
+            : (armed
+                ? (Quat::FromAxisAngle(uOrth,  rTotalRotPre.y)
+                 * Quat::FromAxisAngle(fOrth, -rTotalRotPre.z)
+                 * Quat::FromAxisAngle(rOrth,  rTotalRotPre.x))
+                : (Quat::FromAxisAngle(fOrth, -rTotalRotPre.z * 0.30f)
+                 * Quat::FromAxisAngle(uOrth,  rTotalRotPre.y * 0.36f)
+                 * Quat::FromAxisAngle(rOrth,  rTotalRotPre.x * 0.40f)));
+        targetRPropOriPre = (qAction * qGripCant * qHandBase).Normalized();
+        targetRHandOriPre = targetRPropOriPre;
+        if (isCrossbow) {
+            targetRHandOriPre = (Quat::FromAxisAngle(rOrth, 1.05f) * targetRPropOriPre).Normalized();
+        } else if (armed) {
+            // Account for -0.22 rad qGripCant so Staff/Polearm ready stance (-0.72 rad effective) relaxes cleanly!
+            float effRPitch = rTotalRotPre.x - 0.22f;
+            if (effRPitch < -0.72f) {
+                float extraTilt = std::clamp((-0.72f - effRPitch) * 0.55f, 0.0f, 0.56f);
+                targetRHandOriPre = (targetRPropOriPre * Quat::FromAxisAngle({0.0f, 0.0f, 1.0f}, extraTilt)).Normalized();
+            }
+            // Pull wrist target back by scaled palm center so the weapon hilt sits dead-center in palm!
+            Quat palmOriPred = smoothHandsValid_ ? smoothRHandOri_ : targetRHandOriPre;
+            rHandTarget -= palmOriPred.Rotate(rPalmLocal);
+            // 1P Near-Plane Wrist Guard: on extra-large hands (e.g. 2.03x Giant "big"), keep wrist & palm
+            // cleanly ahead of the 0.55u near-clip plane without pushing past 2H left-arm reach!
+            if (usingFpView) {
+                float wristFwd = (rHandTarget - anchorSkel).Dot(fOrth);
+                float minWristFwd = (1.15f + std::max(0.0f, handBulk - 1.15f) * 0.45f) * invScale;
+                if (wristFwd < minWristFwd) {
+                    rHandTarget += fOrth * (minWristFwd - wristFwd);
+                }
+            }
+        }
+    }
 
     // Anatomical shoulder-shell clamp for melee targets: prevents steep camera pitch or small character
     // scales from collapsing hands inside the shoulder (<36% armLen) or locking elbows straight (>94% armLen)!
@@ -1084,14 +1215,21 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
         Quat livePropOri = (propBaseOri * Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, PI * 0.5f)).Normalized();
         Vec3 shaftAxis = livePropOri.Rotate({0.0f, 1.0f, 0.0f}).Normalized();
 
-        if (mp2h.isTwoHanded && pose.leftHandOnWeaponWeight > 0.5f && IsValidPtr(bones_.lUpperArm)) {
+        if (!skipLeftArm && mp2h.isTwoHanded && pose.leftHandOnWeaponWeight > 0.5f && IsValidPtr(bones_.lUpperArm)) {
             Vec3 lSh = ogre.OldNodeGetDerivedPosition(bones_.lUpperArm);
             if (lSh.IsFinite()) {
                 Vec3 localGrip = pose.useGuardGrip  ? mp2h.leftGuardGripLocal
                                : pose.useSprintGrip ? mp2h.leftSprintGripLocal
                                                     : mp2h.leftGripLocal;
-                Vec3 shaftOrigin = rHandTarget + livePropOri.Rotate({localGrip.x, 0.0f, localGrip.z});
-                float bestY = std::clamp(-(shaftOrigin - lSh).Dot(shaftAxis), mp2h.gripSlideMinY, mp2h.gripSlideMaxY);
+                Quat palmOriPred = smoothHandsValid_ ? smoothRHandOri_ : targetRHandOriPre;
+                Vec3 rPalmPred = rHandTarget + palmOriPred.Rotate(rPalmLocal);
+                float slideMin = mp2h.gripSlideMinY;
+                float slideMax = mp2h.gripSlideMaxY;
+                if (mp2h.isLongShaft) {
+                    localGrip.y = std::clamp(localGrip.y * std::clamp(armRatio, 0.72f, 1.18f), slideMin, slideMax);
+                }
+                Vec3 shaftOrigin = rPalmPred + livePropOri.Rotate({localGrip.x, 0.0f, localGrip.z});
+                float bestY = std::clamp(-(shaftOrigin - lSh).Dot(shaftAxis), slideMin, slideMax);
                 Vec3 closestPt = shaftOrigin + shaftAxis * bestY;
                 Vec3 toClosest = closestPt - lSh;
                 float dist = toClosest.Length();
@@ -1105,26 +1243,22 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
 
         if (usingFpView) {
             // Predict current-frame prop orientation (matches section 3c) and cover full pommel/rear shaft extents!
-            Vec3 rTotEye = pose.rightArm.rotEuler + pose.weaponWhipEuler;
-            Quat qHB = Quat::FromBasis(fOrth, uOrth, rOrth);
-            Quat qGC = Quat::FromAxisAngle(rOrth, -0.22f);
-            Quat qAc = Quat::FromAxisAngle(uOrth,  rTotEye.y)
-                     * Quat::FromAxisAngle(fOrth, -rTotEye.z)
-                     * Quat::FromAxisAngle(rOrth,  rTotEye.x);
-            Quat targetPropEye = (qAc * qGC * qHB).Normalized();
+            Quat targetPropEye = targetRPropOriPre;
             float hzEye = (GetFPAnimator().IsAnyAnimPlaying() || isBlockingNow) ? 32.0f : 20.0f;
             float alphaEye = isNewTick ? (1.0f - std::exp(-rigDt * hzEye)) : 0.0f;
             Quat predBase = smoothHandsValid_ ? Quat::Slerp(smoothRPropOri_, targetPropEye, alphaEye) : targetPropEye;
             Quat predProp = (predBase * Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, PI * 0.5f)).Normalized();
             Vec3 predAxis = predProp.Rotate({0.0f, 1.0f, 0.0f}).Normalized();
+            Quat palmOriPred = smoothHandsValid_ ? smoothRHandOri_ : targetRHandOriPre;
+            Vec3 predHilt = rHandTarget + palmOriPred.Rotate(rPalmLocal);
 
             float minBladeY = mp2h.isLongShaft ? -6.2f : -5.0f;
             float maxBladeY = 15.0f;
-            float tEye = std::clamp((anchorSkel - rHandTarget).Dot(predAxis), minBladeY, maxBladeY);
-            Vec3 closestToEye = rHandTarget + predAxis * tEye;
+            float tEye = std::clamp((anchorSkel - predHilt).Dot(predAxis), minBladeY, maxBladeY);
+            Vec3 closestToEye = predHilt + predAxis * tEye;
             Vec3 awayFromEye = closestToEye - anchorSkel;
             float dEye = awayFromEye.Length();
-            float minEyeClear = 1.66f * invScale;
+            float minEyeClear = std::max(1.66f * armRatio, 1.78f * invScale);
             if (dEye < minEyeClear) {
                 Vec3 pushDir = awayFromEye + rOrth * (0.65f * invScale) + fOrth * (0.35f * invScale);
                 pushDir = pushDir - predAxis * pushDir.Dot(predAxis);
@@ -1204,42 +1338,14 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
         //   For crossbows, smoothRPropOri_ holds the exact studio-calibrated Prop2 aim orientation (zero change to ADS!),
         //   while the visual Bip01 R Hand wrist bone un-pitches +1.05 rad into an ergonomic pistol grip (no 137-deg pretzel!).
         if (IsValidPtr(bones_.rHand)) {
-            Quat qHandBase = Quat::FromBasis(fOrth, uOrth, rOrth);
-            Quat qGripCant = isCrossbow
-                ? Quat{} // Keep crossbow barrel (+Y -> pitched -90 deg) dead-level on crosshair!
-                : (armed ? Quat::FromAxisAngle(rOrth, -0.22f) // Natural ~12.5 deg forward sword cant!
-                         : Quat::FromAxisAngle(fOrth, -0.18f));
-            Quat qAction = isCrossbow
-                ? (Quat::FromAxisAngle(fOrth, -rTotalRot.z * 0.85f)
-                 * Quat::FromAxisAngle(uOrth,  rTotalRot.y * 0.85f)
-                 * Quat::FromAxisAngle(rOrth,  rTotalRot.x * 1.00f))
-                : (armed
-                    // TRUE 3D MARTIAL-PLANE COMPOSITION FOR ARMED MELEE:
-                    //   1st (innermost): Pitch around rOrth  (rTotalRot.x) — tips blade forward (-1.35 = DEAD FLAT HORIZONTAL!) or overhead (+1.30!)
-                    //   2nd (middle):    Roll  around fOrth (-rTotalRot.z) — cants swing plane (0 = pure vertical, -PI/2 = flat R->L, +PI/2 = flat L->R, PI = rising!)
-                    //   3rd (outermost): Yaw   around uOrth  (rTotalRot.y) — sweeps the ENTIRE plane horizontally across 180 deg around the player!
-                    ? (Quat::FromAxisAngle(uOrth,  rTotalRot.y)
-                     * Quat::FromAxisAngle(fOrth, -rTotalRot.z)
-                     * Quat::FromAxisAngle(rOrth,  rTotalRot.x))
-                    : (Quat::FromAxisAngle(fOrth, -rTotalRot.z * 0.30f)
-                     * Quat::FromAxisAngle(uOrth,  rTotalRot.y * 0.36f)
-                     * Quat::FromAxisAngle(rOrth,  rTotalRot.x * 0.40f)));
-            Quat targetRPropOri = (qAction * qGripCant * qHandBase).Normalized();
-            Quat targetRHandOri = targetRPropOri;
-            if (isCrossbow) {
-                targetRHandOri = (Quat::FromAxisAngle(rOrth, 1.05f) * targetRPropOri).Normalized();
-            } else if (armed && rTotalRot.x < -0.82f) {
-                // Ergonomic thumb-forward grip in hand-local pitch axis (+Z = right/hinge in qHandBase):
-                // keeps wrist comfortable during dead-flat sweeps & thrusts while Prop2 holds exact blade alignment!
-                float extraTilt = std::clamp((-0.82f - rTotalRot.x) * 0.62f, 0.0f, 0.56f);
-                targetRHandOri = (targetRPropOri * Quat::FromAxisAngle({0.0f, 0.0f, 1.0f}, extraTilt)).Normalized();
-            }
+            Quat targetRPropOri = targetRPropOriPre;
+            Quat targetRHandOri = targetRHandOriPre;
 
             Vec3 faDirR = IsValidPtr(bones_.rForearm)
                 ? (ogre.OldNodeGetDerivedPosition(bones_.rHand) - ogre.OldNodeGetDerivedPosition(bones_.rForearm))
                 : Vec3{};
             if (IsValidPtr(bones_.rForearm)) {
-                targetRHandOri = ClampToWristCone(targetRHandOri, faDirR, uOrth, 1.46f);
+                targetRHandOri = ClampToWristCone(targetRHandOri, faDirR, uOrth, 1.40f);
             }
 
             Quat finalRHandOri = smoothRHandOri_;
@@ -1247,7 +1353,7 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
                 smoothRPropOri_ = targetRPropOri;
                 finalRHandOri   = targetRHandOri;
                 if (IsValidPtr(bones_.rForearm)) {
-                    finalRHandOri = ClampToWristCone(finalRHandOri, faDirR, uOrth, 1.54f);
+                    finalRHandOri = ClampToWristCone(finalRHandOri, faDirR, uOrth, 1.44f);
                 }
                 smoothRHandOri_ = finalRHandOri;
             } else if (isNewTick) {
@@ -1256,7 +1362,7 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
                 Quat desiredHandStep = Quat::Slerp(prevR, targetRHandOri, handSmoothAlpha);
                 Quat steppedR = RateLimitQuatStep(prevR, desiredHandStep, 20.5f * rigDt);
                 if (IsValidPtr(bones_.rForearm)) {
-                    steppedR = ClampToWristCone(steppedR, faDirR, uOrth, 1.54f);
+                    steppedR = ClampToWristCone(steppedR, faDirR, uOrth, 1.44f);
                 }
                 finalRHandOri = RateLimitQuatStep(prevR, steppedR, 21.0f * rigDt);
                 smoothRHandOri_ = finalRHandOri;
@@ -1276,6 +1382,9 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
     if (!skipLeftArm) {
         Vec3 effLHandTarget = lHandTarget;
         Vec3 effLHandRot    = pose.leftArm.rotEuler;
+        bool hasMeleeLGripContact = false;
+        Vec3 meleeLGripPoint{};
+        Quat meleeTargetShaftLOri{};
         if (isCrossbow && armed && IsValidPtr(bones_.rHand)) {
             ogre.SkeletonUpdateTransforms(skel);
             const CrossbowModelProfile& xp = GetCrossbowProfile(pose.crossbowModel);
@@ -1285,7 +1394,7 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             float blkBlend = GetFPAnimator().GetBlockBlend();
             float fpPushLive = usingFpView
                 ? ((xp.fpHipPush + (xp.fpAdsPush - xp.fpHipPush) * blkBlend)
-                   * (1.0f - relBlend * 0.92f) * invScale)
+                   * (1.0f - relBlend * 0.92f) * pose.crossbowSprintPushScale * invScale)
                 : 0.0f;
             Vec3 livePropPos = rHandLivePos + fOrth * fpPushLive;
             auto bowToSkel = [&](const Vec3& localPt) {
@@ -1377,8 +1486,10 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
                 effLHandTarget = forendSkel + (relTarget - forendSkel) * relBlend;
             } else if (!GetFPAnimator().IsActionActive() ||
                        GetFPAnimator().GetCurrentAction() == FPAnimAction::CrossbowFire) {
-                // Keep left hand locked cleanly beneath the real 3D forend stock during carry, ADS, & firing recoil!
-                effLHandTarget = effLHandTarget + (forendSkel - effLHandTarget) * 0.96f;
+                // Keep left hand locked cleanly beneath the real 3D forend stock during carry, ADS, & firing recoil,
+                // while releasing smoothly into a natural pumping off-hand during 1H-sprintable crossbow dashes!
+                float forendLockW = 0.96f * std::clamp(pose.crossbowSprintLeftOnForend, 0.0f, 1.0f);
+                effLHandTarget = effLHandTarget + (forendSkel - effLHandTarget) * forendLockW;
             }
 
             // Soft anatomical reach clamp so even extreme recoil never hyper-extends the left elbow!
@@ -1391,53 +1502,84 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             }
         } else if (!isCrossbow && armed && pose.leftHandOnWeaponWeight > 0.01f && IsValidPtr(bones_.rHand)) {
             // REAL 3D MELEE WEAPON-LOCKED LEFT-HAND POMMEL / TSUKA / POLEARM SHAFT GRIP IK!
-            // Computes the live Bip01 Prop2 melee transform (+90 deg Y cutting-edge aligned) and locks
-            // the left hand directly onto this archetype's measured binary-mesh handle/shaft contact!
+            // Aligns Bip01 L Hand directly around the 3D weapon shaft (matching render_melee_studio.py)
+            // and offsets the left wrist by the EXACT scaled left-palm vector so BOTH hands wrap dead-center
+            // around the staff/sword handle on every race & size from 0.60x Tiny Hiver to 2.25x Giant "big"!
             ogre.SkeletonUpdateTransforms(skel);
             const MeleeWeaponProfile& mp = GetMeleeProfile(pose.meleeArchetype);
-            // Account for wrist-to-palm center offset on extra-large hands (hBulk > 1.0) so BOTH hands
-            // wrap cleanly AROUND the staff/sword shaft instead of the shaft stabbing through the wrists!
-            const float palmExcess = std::clamp(handBulk - 1.0f, 0.0f, 1.40f);
-            Vec3 rPalmOffset = smoothRHandOri_.Rotate({0.52f * palmExcess, 0.0f, -0.16f * palmExcess}) * invScale;
-            Vec3 rHandLivePos = ogre.OldNodeGetDerivedPosition(bones_.rHand) + rPalmOffset;
+            Quat liveRHandOri = ogre.OldNodeGetDerivedOrientation(bones_.rHand);
+            Vec3 rHandLivePos = ogre.OldNodeGetDerivedPosition(bones_.rHand) + liveRHandOri.Rotate(rPalmLocal);
             Quat livePropOri  = (smoothRPropOri_ * Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, PI * 0.5f)).Normalized();
+            Vec3 shaftUp = livePropOri.Rotate({0.0f, 1.0f, 0.0f}).Normalized();
+            Vec3 edgeFwd = livePropOri.Rotate({0.0f, 0.0f, 1.0f}).Normalized();
 
             Vec3 localGrip = pose.useGuardGrip  ? mp.leftGuardGripLocal
                            : pose.useSprintGrip ? mp.leftSprintGripLocal
                                                 : mp.leftGripLocal;
-            if (mp.isLongShaft && std::fabs(pose.leftHandSlideY) > 0.005f) {
-                localGrip.y = std::clamp(localGrip.y + pose.leftHandSlideY, mp.gripSlideMinY, mp.gripSlideMaxY);
+            float avgHandY = 0.5f * (std::clamp(std::fabs(rHandScale.y), 0.55f, 2.5f) +
+                                     std::clamp(std::fabs(lHandScale.y), 0.55f, 2.5f));
+            float effMinY = mp.gripSlideMinY;
+            float effMaxY = mp.gripSlideMaxY;
+            if (mp.isLongShaft) {
+                // Scale long-shaft span organically with arm length and prevent hands from merging on giant fists!
+                effMinY = std::max(mp.gripSlideMinY, 1.15f * avgHandY);
+                localGrip.y = std::clamp(localGrip.y * std::clamp(armRatio, 0.72f, 1.18f), effMinY, effMaxY);
+                if (std::fabs(pose.leftHandSlideY) > 0.005f) {
+                    localGrip.y = std::clamp(localGrip.y + pose.leftHandSlideY, effMinY, effMaxY);
+                }
+            } else if (mp.isTwoHanded && localGrip.y < 0.0f) {
+                effMaxY = std::max(mp.gripSlideMinY, std::min(mp.gripSlideMaxY, -0.90f * avgHandY));
+                localGrip.y = std::clamp(localGrip.y, effMinY, effMaxY);
             }
 
-            // For ALL two-handed melee weapons (Katana, Heavy, Hacker 2H, Polearm), if a wide swing or guard
-            // pulls the desired handle/shaft grip past left-arm reach, slide the left hand smoothly along the
-            // REAL 3D handle line [gripSlideMinY, gripSlideMaxY] so the hand stays 100% locked ON the handle!
+            // Build ergonomic shaft-wrapped Left Hand orientation:
+            //   - Round long shafts (Staff/Polearm): project left-shoulder->grip approach perp to shaftUp
+            //     so fingers curl around the shaft in the exact forearm approach plane (ZERO wrist-cone twist!)
+            //   - Flat-hilt 2H blades (Katana/Heavy/Hacker): align +X with cutting edge + palmRoll!
+            Vec3 lShRef = IsValidPtr(bones_.lUpperArm) ? ogre.OldNodeGetDerivedPosition(bones_.lUpperArm) : (anchorSkel - rOrth * 1.6f);
+            Vec3 rawGripEst = rHandLivePos + livePropOri.Rotate(localGrip);
+            Vec3 gripX = edgeFwd;
+            if (mp.isLongShaft) {
+                Vec3 approach = rawGripEst - lShRef;
+                Vec3 perp = approach - shaftUp * approach.Dot(shaftUp);
+                if (perp.LengthSq() > 0.04f) gripX = perp.Normalized();
+            }
+            Vec3 lSide = gripX.Cross(-shaftUp).Normalized();
+            if (lSide.LengthSq() < 0.25f) lSide = -rOrth;
+            Quat qGripL = Quat::FromBasis(gripX, -shaftUp, lSide);
+            Quat targetShaftLOri = mp.isLongShaft
+                ? qGripL
+                : (Quat::FromAxisAngle(shaftUp, mp.leftHandPalmRoll) * qGripL).Normalized();
+            meleeTargetShaftLOri = targetShaftLOri;
+
+            // Compute shaft-wrapped palm-to-wrist vector in skeleton space BEFORE reach-interval check
+            Quat palmOriLPred = smoothHandsValid_ ? smoothLHandOri_ : targetShaftLOri;
+            Vec3 lPalmVecSkel = palmOriLPred.Rotate(lPalmLocal);
             Vec3 weaponGripSkel = rHandLivePos + livePropOri.Rotate(localGrip);
-            float reachMinY = mp.gripSlideMinY;
-            float reachMaxY = mp.gripSlideMaxY;
+            float reachMinY = effMinY;
+            float reachMaxY = effMaxY;
             bool hasReachInterval = false;
             if (IsValidPtr(bones_.lUpperArm) && IsValidPtr(bones_.lForearm) && IsValidPtr(bones_.lHand)) {
                 Vec3 lShPos = ogre.OldNodeGetDerivedPosition(bones_.lUpperArm);
                 float maxLReach = ((ogre.OldNodeGetDerivedPosition(bones_.lForearm) - lShPos).Length() +
                                    (ogre.OldNodeGetDerivedPosition(bones_.lHand) - ogre.OldNodeGetDerivedPosition(bones_.lForearm)).Length()) * 0.94f;
                 if (mp.isTwoHanded) {
-                    Vec3 shaftAxis = livePropOri.Rotate({0.0f, 1.0f, 0.0f}).Normalized();
-                    Vec3 shaftOrigin = rHandLivePos + livePropOri.Rotate({localGrip.x, 0.0f, localGrip.z});
+                    Vec3 shaftOrigin = rHandLivePos + livePropOri.Rotate({localGrip.x, 0.0f, localGrip.z}) - lPalmVecSkel;
                     Vec3 d = shaftOrigin - lShPos;
-                    float b = d.Dot(shaftAxis);
+                    float b = d.Dot(shaftUp);
                     float c = d.LengthSq() - maxLReach * maxLReach;
                     float disc = b * b - c;
                     if (disc >= 0.0f) {
                         float root = std::sqrt(disc);
-                        reachMinY = std::clamp(-b - root, mp.gripSlideMinY, mp.gripSlideMaxY);
-                        reachMaxY = std::clamp(-b + root, mp.gripSlideMinY, mp.gripSlideMaxY);
+                        reachMinY = std::clamp(-b - root, effMinY, effMaxY);
+                        reachMaxY = std::clamp(-b + root, effMinY, effMaxY);
                         if (reachMinY > reachMaxY) std::swap(reachMinY, reachMaxY);
                         hasReachInterval = true;
                     } else {
-                        reachMinY = reachMaxY = std::clamp(-b, mp.gripSlideMinY, mp.gripSlideMaxY);
+                        reachMinY = reachMaxY = std::clamp(-b, effMinY, effMaxY);
                         hasReachInterval = true;
                     }
-                    if ((weaponGripSkel - lShPos).Length() > maxLReach) {
+                    if (((weaponGripSkel - lPalmVecSkel) - lShPos).Length() > maxLReach) {
                         localGrip.y = std::clamp(localGrip.y, reachMinY, reachMaxY);
                         weaponGripSkel = rHandLivePos + livePropOri.Rotate(localGrip);
                     }
@@ -1459,7 +1601,7 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
                     float desiredY = smoothLocalGripY_ + (localGrip.y - smoothLocalGripY_) * alpha;
                     float maxSlide = 42.0f * rigDt;
                     float deltaY = std::clamp(desiredY - smoothLocalGripY_, -maxSlide, maxSlide);
-                    smoothLocalGripY_ = std::clamp(smoothLocalGripY_ + deltaY, mp.gripSlideMinY, mp.gripSlideMaxY);
+                    smoothLocalGripY_ = std::clamp(smoothLocalGripY_ + deltaY, effMinY, effMaxY);
                     if (hasReachInterval) {
                         smoothLocalGripY_ = std::clamp(smoothLocalGripY_, reachMinY, reachMaxY);
                     }
@@ -1469,10 +1611,13 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             }
 
             float w = std::clamp(pose.leftHandOnWeaponWeight, 0.0f, 1.0f);
-            // Pull left wrist back by palmExcess along -fOrth so giant left palms/fingers grip AROUND the shaft!
-            Vec3 lWristForPalm = weaponGripSkel - fOrth * (0.48f * palmExcess * invScale);
+            Vec3 lWristForPalm = weaponGripSkel - lPalmVecSkel;
             effLHandTarget = effLHandTarget + (lWristForPalm - effLHandTarget) * w;
             effLHandRot.z += mp.leftHandPalmRoll * w;
+            if (w > 0.5f) {
+                hasMeleeLGripContact = true;
+                meleeLGripPoint = weaponGripSkel;
+            }
 
             // Soft anatomical reach clamp so wide two-handed sweeps & thrusts never hyper-extend the left elbow!
             if (IsValidPtr(bones_.lUpperArm) && IsValidPtr(bones_.lForearm) && IsValidPtr(bones_.lHand)) {
@@ -1505,9 +1650,9 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             Vec3 ab = sB - sA;
             float t = std::clamp((eP - sA).Dot(ab) / std::max(1e-6f, ab.LengthSq()), 0.0f, 1.0f);
             float distToTorso = (eP - (sA + ab * t)).Length();
-            float clearLim = 1.70f * invScale;
+            float clearLim = 1.70f * armRatio;
             if (distToTorso < clearLim) {
-                float pushT = std::clamp((clearLim - distToTorso) / (0.45f * invScale), 0.0f, 1.0f);
+                float pushT = std::clamp((clearLim - distToTorso) / (0.45f * armRatio), 0.0f, 1.0f);
                 pushT = pushT * pushT * (3.0f - 2.0f * pushT);
                 Vec3 outPole = (-rOrth * 1.45f + fOrth * 0.40f - uOrth * 0.15f).Normalized();
                 Vec3 blendedPole = (lPole + (outPole - lPole) * pushT).Normalized();
@@ -1519,6 +1664,10 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             Vec3 faAxis = (ogre.OldNodeGetDerivedPosition(bones_.lHand) - ogre.OldNodeGetDerivedPosition(bones_.lForearm)).Normalized();
             if (faAxis.LengthSq() > 0.5f) {
                 float foreRoll = 0.12f - effLHandRot.z * 0.14f;
+                if (!isCrossbow && armed && pose.leftHandOnWeaponWeight > 0.5f) {
+                    const MeleeWeaponProfile& mpL = GetMeleeProfile(pose.meleeArchetype);
+                    foreRoll = mpL.leftHandPalmRoll * 0.45f;
+                }
                 ogre.OldNodeRotateQuat(bones_.lForearm, Quat::FromAxisAngle(faAxis, foreRoll), TS_WORLD);
                 ogre.OldNodeNeedUpdate(bones_.lForearm, true);
                 ogre.SkeletonUpdateTransforms(skel);
@@ -1532,18 +1681,24 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
                         * Quat::FromAxisAngle(rOrth, effLHandRot.x * 0.45f);
             Quat targetLHandOri = (qLAct * qLBase).Normalized();
 
+            // When locked onto a 2H melee weapon shaft/handle (Staff, Polearm, Katana, Heavy, Hacker 2H),
+            // align Bip01 L Hand directly around the 3D shaft axis so thumb & fingers wrap naturally!
+            if (!isCrossbow && armed && pose.leftHandOnWeaponWeight > 0.01f) {
+                targetLHandOri = Quat::Slerp(targetLHandOri, meleeTargetShaftLOri, std::clamp(pose.leftHandOnWeaponWeight, 0.0f, 1.0f));
+            }
+
             Vec3 faDirL = IsValidPtr(bones_.lForearm)
                 ? (ogre.OldNodeGetDerivedPosition(bones_.lHand) - ogre.OldNodeGetDerivedPosition(bones_.lForearm))
                 : Vec3{};
             if (IsValidPtr(bones_.lForearm)) {
-                targetLHandOri = ClampToWristCone(targetLHandOri, faDirL, uOrth, 1.46f);
+                targetLHandOri = ClampToWristCone(targetLHandOri, faDirL, uOrth, 1.40f);
             }
 
             Quat finalLHandOri = smoothLHandOri_;
             if (!smoothHandsValid_) {
                 finalLHandOri = targetLHandOri;
                 if (IsValidPtr(bones_.lForearm)) {
-                    finalLHandOri = ClampToWristCone(finalLHandOri, faDirL, uOrth, 1.54f);
+                    finalLHandOri = ClampToWristCone(finalLHandOri, faDirL, uOrth, 1.44f);
                 }
                 smoothLHandOri_ = finalLHandOri;
             } else if (isNewTick) {
@@ -1551,11 +1706,33 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
                 Quat desiredLStep = Quat::Slerp(prevL, targetLHandOri, handSmoothAlpha);
                 Quat steppedL = RateLimitQuatStep(prevL, desiredLStep, 20.5f * rigDt);
                 if (IsValidPtr(bones_.lForearm)) {
-                    steppedL = ClampToWristCone(steppedL, faDirL, uOrth, 1.54f);
+                    steppedL = ClampToWristCone(steppedL, faDirL, uOrth, 1.44f);
                 }
                 finalLHandOri = RateLimitQuatStep(prevL, steppedL, 21.0f * rigDt);
                 smoothLHandOri_ = finalLHandOri;
             }
+
+            // Closed-form 2H left-palm re-seat: if Slerp/rate-limiting or ClampToWristCone rotated
+            // finalLHandOri away from the predicted palm vector, re-solve left arm IK so the REAL scaled
+            // left palm stays locked at 0.00u on the shaft even mid-slash and on 2.25x Giant hands!
+            if (hasMeleeLGripContact && IsValidPtr(bones_.lUpperArm) && IsValidPtr(bones_.lForearm)) {
+                Vec3 exactLWrist = meleeLGripPoint - finalLHandOri.Rotate(lPalmLocal);
+                Vec3 lShPos2 = ogre.OldNodeGetDerivedPosition(bones_.lUpperArm);
+                float maxLReach2 = ((ogre.OldNodeGetDerivedPosition(bones_.lForearm) - lShPos2).Length() +
+                                    (ogre.OldNodeGetDerivedPosition(bones_.lHand) - ogre.OldNodeGetDerivedPosition(bones_.lForearm)).Length()) * 0.95f;
+                Vec3 d2 = exactLWrist - lShPos2;
+                float dl2 = d2.Length();
+                if (dl2 > maxLReach2 && maxLReach2 > 1.0f) {
+                    exactLWrist = lShPos2 + d2 * (maxLReach2 / dl2);
+                }
+                if ((exactLWrist - ogre.OldNodeGetDerivedPosition(bones_.lHand)).LengthSq() > 0.0025f) {
+                    SolveTwoBoneIK(skel, bones_.lUpperArm, bones_.lForearm, bones_.lHand, exactLWrist, lPole, 1.0f);
+                    Vec3 faDirL2 = ogre.OldNodeGetDerivedPosition(bones_.lHand) - ogre.OldNodeGetDerivedPosition(bones_.lForearm);
+                    finalLHandOri = ClampToWristCone(finalLHandOri, faDirL2, uOrth, 1.44f);
+                    smoothLHandOri_ = finalLHandOri;
+                }
+            }
+
             Quat curLHandOri = ogre.OldNodeGetDerivedOrientation(bones_.lHand);
             Quat qDeltaL = (finalLHandOri * curLHandOri.Inverse()).Normalized();
             ogre.OldNodeRotateQuat(bones_.lHand, qDeltaL, TS_WORLD);
@@ -1631,34 +1808,23 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
     crossbowSyncPending_ = false;
     crossbowGunPtr_ = nullptr;
     if (armed && IsValidPtr(weaponPropBone) && IsValidPtr(bones_.rHand)) {
-        // Prevent Bip01 Prop2 from inheriting giant non-uniform R Hand bulk scales (e.g. 2.04x!)
-        // which would shear/stretch the weapon mesh and skew handle placement in the palm!
-        ogre.OldNodeSetInheritScale(weaponPropBone, false);
         ogre.OldNodeSetScale(weaponPropBone, {1.0f, 1.0f, 1.0f});
         ogre.OldNodeNeedUpdate(weaponPropBone, true);
-        propInheritScaleDisabled_ = true;
         ogre.SkeletonUpdateTransforms(skel);
 
         Vec3 handPos = ogre.OldNodeGetDerivedPosition(bones_.rHand);
-        Vec3 propPos = ogre.OldNodeGetDerivedPosition(weaponPropBone);
+        Quat liveRHandOri = ogre.OldNodeGetDerivedOrientation(bones_.rHand);
         Quat propOri = ogre.OldNodeGetDerivedOrientation(weaponPropBone);
 
         const CrossbowModelProfile& xp = GetCrossbowProfile(pose.crossbowModel);
         float fpCrossbowPush = (usingFpView && isCrossbow)
             ? ((xp.fpHipPush + (xp.fpAdsPush - xp.fpHipPush) * GetFPAnimator().GetBlockBlend())
-               * (1.0f - GetFPAnimator().GetReloadBlend() * 0.92f) * invScale)
+               * (1.0f - GetFPAnimator().GetReloadBlend() * 0.92f) * pose.crossbowSprintPushScale * invScale)
             : 0.0f;
-        // On extra-large hands (hBulk > 1.0), seat Bip01 Prop2 inside the scaled right palm/fingers
-        // center instead of at the wrist joint (0.00u change on standard 1.0x hands!).
-        const float palmExcess = isCrossbow ? 0.0f : std::clamp(handBulk - 1.0f, 0.0f, 1.40f);
-        Vec3 rPalmOffset = smoothRHandOri_.Rotate({0.52f * palmExcess, 0.0f, -0.16f * palmExcess}) * invScale;
-        Vec3 desiredPropPos = handPos + rPalmOffset + fOrth * fpCrossbowPush;
-        // BINARY-VERIFIED MELEE BLADE ALIGNMENT:
-        // All Kenshi melee meshes (Katana, Nodachi, Sabre, Falling Sun, Cleaver, Naginata) have:
-        //   +Y = blade tip (UP), +Z = razor cutting edge & knuckle guard, -Z = blunt spine!
-        // Since handOri maps local +X->fOrth, +Y->uOrth, +Z->rOrth, rotating melee Prop2 by +90 deg
-        // around local +Y maps local +Z (cutting edge!) dead-forward onto +fOrth away from the player!
-        // Crossbows use exact studio-calibrated smoothRPropOri_ (+Y barrel fwd, -X sight rail UP) untouched!
+        // Seat Bip01 Prop2 dead-center inside the scaled right palm pocket (exact across 0.60x..2.25x!)
+        // while keeping studio-calibrated crossbow ADS push untouched!
+        Vec3 rPalmOffLive = isCrossbow ? Vec3{} : liveRHandOri.Rotate(rPalmLocal);
+        Vec3 desiredPropPos = handPos + rPalmOffLive + fOrth * fpCrossbowPush;
         Quat targetPropOri = isCrossbow
             ? smoothRPropOri_
             : (smoothRPropOri_ * Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, PI * 0.5f)).Normalized();
@@ -1666,22 +1832,15 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             ? Quat::Slerp(origPropDerivedOri, targetPropOri, ikBlend)
             : targetPropOri;
 
-        // Rotate first, then translate cleanly in world space (plus a 2nd-pass residual snap for
-        // non-uniformly scaled parent hands so the weapon hilt sits dead-center in the palm!)
+        // Exact 1-pass closed-form OldBone placement (immune to Kenshi's non-uniform parentScale.y math!)
         Quat deltaQ = (desiredPropOri * propOri.Inverse()).Normalized();
         ogre.OldNodeRotateQuat(weaponPropBone, deltaQ, TS_WORLD);
-        ogre.OldNodeTranslate(weaponPropBone, desiredPropPos - propPos, TS_WORLD);
-        ogre.OldNodeNeedUpdate(weaponPropBone, true);
-        ogre.SkeletonUpdateTransforms(skel);
-        Vec3 propPosAfter = ogre.OldNodeGetDerivedPosition(weaponPropBone);
-        if (propPosAfter.IsFinite() && (desiredPropPos - propPosAfter).LengthSq() > 1e-4f) {
-            ogre.OldNodeTranslate(weaponPropBone, desiredPropPos - propPosAfter, TS_WORLD);
-            ogre.OldNodeNeedUpdate(weaponPropBone, true);
-        }
+        SetOldBoneDerivedPosition(ogre, weaponPropBone, desiredPropPos);
 
         // Exact world-space hilt & blade axis directly from our verified +Y weapon mesh axis (1:1 visual hitbox!)
         Vec3 bladeAxisSkel = desiredPropOri.Rotate({0.0f, 1.0f, 0.0f}).Normalized();
-        liveWeaponHiltWorld_ = charPos + charOri.Rotate(desiredPropPos * charScale);
+        Vec3 propScaled{desiredPropPos.x * snScale.x, desiredPropPos.y * snScale.y, desiredPropPos.z * snScale.z};
+        liveWeaponHiltWorld_ = charPos + charOri.Rotate(propScaled);
         liveWeaponDirWorld_  = charOri.Rotate(bladeAxisSkel).Normalized();
         liveWeaponValid_     = !isCrossbow && (ikBlend > 0.35f) && liveWeaponHiltWorld_.IsFinite() && liveWeaponDirWorld_.LengthSq() > 0.5f;
 

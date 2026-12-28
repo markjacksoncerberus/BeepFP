@@ -400,6 +400,7 @@ void FPAnimator::Reset() {
     glowPulse_ = 0.0f;
     moveBlend_ = 0.0f;
     sprintBlend_ = 0.0f;
+    locoSpeed_ = 0.82f;
     blockBlend_ = 0.0f;
     heavyChargeBlend_ = 0.0f;
     reloadBlend_ = 0.0f;
@@ -436,6 +437,8 @@ void FPAnimator::Reset() {
     pose_.leftHandSlideY = 0.0f;
     pose_.useGuardGrip = false;
     pose_.useSprintGrip = false;
+    pose_.crossbowSprintLeftOnForend = 1.0f;
+    pose_.crossbowSprintPushScale = 1.0f;
 }
 
 void FPAnimator::Update(
@@ -455,7 +458,8 @@ void FPAnimator::Update(
     float swayMult,
     bool enclosedScopeActive,
     float heavyChargeFrac,
-    HealAnimMode healMode)
+    HealAnimMode healMode,
+    float locoSpeed)
 {
     if (!std::isfinite(dt) || dt <= 0.0f) return;
     dt = std::clamp(dt, 0.0005f, 0.045f);
@@ -467,9 +471,11 @@ void FPAnimator::Update(
     if (!std::isfinite(crossbowReloadFrac)) crossbowReloadFrac = 0.0f;
     if (!std::isfinite(adsSpeedMult)) adsSpeedMult = 1.0f;
     if (!std::isfinite(blockBlend_)) blockBlend_ = 0.0f;
+    if (!std::isfinite(locoSpeed)) locoSpeed = 0.82f;
     sprintFactor = std::clamp(sprintFactor, 0.0f, 1.0f);
     strafeInput = std::clamp(strafeInput, -1.0f, 1.0f);
     heavyChargeFrac = std::clamp(heavyChargeFrac, 0.0f, 1.0f);
+    locoSpeed = std::clamp(locoSpeed, 0.15f, 1.25f);
 
     if (!springsInited_) {
         rPoleSpring_.Set({0.82f, -0.68f, -0.25f});
@@ -503,7 +509,8 @@ void FPAnimator::Update(
         }
     }
 
-    // Mass factor & archetype detection: heavy greatswords/polearms have lusher inertia lag; fists/short blades snap faster!
+    // Mass factor & archetype detection: heavy greatswords/polearms/sniper crossbows have lusher inertia lag;
+    // fists/short blades/light scrap crossbows snap faster!
     const bool isCrossbow = (weapon.style == WSTYLE_CROSSBOW);
     const bool armed = (weapon.style != WSTYLE_UNARMED);
     const MeleeArchetype meleeArch = isCrossbow
@@ -513,8 +520,9 @@ void FPAnimator::Update(
         lastMeleeArch_ = meleeArch;
     }
     const MeleeWeaponProfile& mp = GetMeleeProfile(meleeArch);
+    const CrossbowModelProfile& xp = GetCrossbowProfile(weapon.crossbowModel);
     const bool twoHanded = isCrossbow ? false : mp.isTwoHanded;
-    float massFactor = isCrossbow ? 0.90f : mp.massFactor;
+    float massFactor = isCrossbow ? xp.massFactor : mp.massFactor;
 
     // Smooth locomotion, breathing, & stance blends (wrap phases mod 2*PI to prevent multi-hour drift!)
     breathPhase_ += dt * (1.85f + sprintBlend_ * 1.45f);
@@ -522,6 +530,8 @@ void FPAnimator::Update(
     float targetMove = (isMoving && !isAirborne) ? 1.0f : 0.0f;
     moveBlend_   += (targetMove - moveBlend_) * std::clamp(dt * 8.5f, 0.0f, 1.0f);
     sprintBlend_ += (sprintFactor - sprintBlend_) * std::clamp(dt * 7.5f, 0.0f, 1.0f);
+    float targetLocoSpeed = std::max(locoSpeed, sprintFactor);
+    locoSpeed_   += (targetLocoSpeed - locoSpeed_) * std::clamp(dt * 8.5f, 0.0f, 1.0f);
     bool wantReloadAnim = isCrossbow && isCrossbowReloading && (action_ == FPAnimAction::Idle);
     reloadBlend_ += ((wantReloadAnim ? 1.0f : 0.0f) - reloadBlend_) * std::clamp(dt * 12.0f, 0.0f, 1.0f);
     if (!wantReloadAnim && reloadBlend_ < 0.005f) reloadBlend_ = 0.0f;
@@ -559,15 +569,23 @@ void FPAnimator::Update(
 
     airBlend_    += ((isAirborne ? 1.0f : 0.0f) - airBlend_) * std::clamp(dt * 9.0f, 0.0f, 1.0f);
 
-    // Figure-8 Lissajous human gait + subtle footstep heel-strike impulse
+    // Weapon-specific stride clock driven by bespoke walkStrideFreq / sprintStrideFreq modulated by locoSpeed & sprintBlend!
     if (moveBlend_ > 0.02f) {
-        float strideFreq = 6.8f + sprintBlend_ * 4.4f;
+        float baseWalkFreq = isCrossbow ? xp.walkStrideFreq : mp.walkStrideFreq;
+        float baseSprFreq  = isCrossbow ? xp.sprintStrideFreq : mp.sprintStrideFreq;
+        float speedScale   = std::clamp(0.62f + 0.46f * locoSpeed_, 0.68f, 1.05f);
+        float walkCadence  = baseWalkFreq * speedScale;
+        float strideFreq   = walkCadence + (baseSprFreq - walkCadence) * sprintBlend_;
         walkPhase_ += dt * strideFreq;
         if (walkPhase_ > 2.0f * PI) walkPhase_ = std::fmod(walkPhase_, 2.0f * PI);
         float curSin = std::sin(walkPhase_);
-        // Detect stride zero-crossing (foot plant!) for tactile heel-strike micro-impulse!
+        // Detect stride zero-crossing (foot plant!) for tactile weight-scaled heel-strike impulse!
         if ((prevWalkSin_ < 0.0f && curSin >= 0.0f) || (prevWalkSin_ > 0.0f && curSin <= 0.0f)) {
-            stepImpulseSpring_.Impulse(-0.32f * moveBlend_ * (0.65f + sprintBlend_ * 0.85f));
+            float stepDamp = isCrossbow
+                ? ((1.0f - blockBlend_ * (1.0f - xp.adsWalkDamp)) * (1.0f - reloadBlend_ * 0.85f))
+                : (1.0f - blockBlend_ * 0.45f);
+            float speedImp = std::clamp(0.45f + 0.55f * locoSpeed_, 0.50f, 1.05f) * (0.75f + 0.55f * sprintBlend_);
+            stepImpulseSpring_.Impulse(-0.24f * moveBlend_ * std::clamp(massFactor, 0.65f, 1.65f) * speedImp * stepDamp);
         }
         prevWalkSin_ = curSin;
     }
@@ -598,11 +616,7 @@ void FPAnimator::Update(
     recoilRotSpring_.Update({0, 0, 0}, 12.5f, 0.86f, dt);
     camWeightSpring_.Update({0, 0, 0}, 12.0f, 0.85f, dt);
 
-    // Organic figure-8 walking gait + breathing + spring dip
-    float gaitAmp = moveBlend_ * (1.0f - blockBlend_ * 0.55f);
-    float fig8X = std::sin(walkPhase_) * (0.024f + sprintBlend_ * 0.032f) * gaitAmp;
-    float fig8Y = (-0.5f * std::cos(walkPhase_ * 2.0f) - 0.5f) * (0.022f + sprintBlend_ * 0.034f) * gaitAmp;
-    float fig8Z = std::sin(walkPhase_ * 2.0f) * (0.012f + sprintBlend_ * 0.020f) * gaitAmp;
+    // Breathing + physical inertia springs ONLY (NO universal fig8X/Y/Z — each weapon owns its bespoke locomotion wave!)
     float breathY = std::sin(breathPhase_) * (0.008f + sprintBlend_ * 0.005f);
     float breathPitch = std::cos(breathPhase_) * 0.018f;
 
@@ -612,14 +626,15 @@ void FPAnimator::Update(
     Vec3 recR  = recoilRotSpring_.Value();
 
     Vec3 globalOff{
-        fig8X + swayP.x,
-        fig8Y + breathY + swayP.y + std::clamp(landSpring_.val, -0.22f, 0.16f) + stepImpulseSpring_.val * 0.045f - airBlend_ * 0.04f,
-        fig8Z + swayP.z
+        swayP.x,
+        breathY + swayP.y + std::clamp(landSpring_.val, -0.22f, 0.16f)
+            + stepImpulseSpring_.val * (0.036f * std::clamp(massFactor, 0.70f, 1.55f))
+            - airBlend_ * 0.04f,
+        swayP.z
     };
 
     // ---- DEFAULT READY STANCES, SPRINT CARRIES, GUARDS, & BESPOKE CHOREOGRAPHY ----
-    // Per-gun studio-calibrated crossbow hip/ADS/reload profiles across ALL 7 Kenshi crossbows!
-    const CrossbowModelProfile& xp = GetCrossbowProfile(weapon.crossbowModel);
+    // Per-gun studio-calibrated crossbow hip/walk/sprint/ADS/reload profiles across ALL 7 Kenshi crossbows!
     float u = (actionDuration_ > 1e-4f) ? std::clamp(actionTime_ / actionDuration_, 0.0f, 1.0f) : 0.0f;
     bool showLeg = false;
     bool leftHandStrike = false;
@@ -632,6 +647,8 @@ void FPAnimator::Update(
     float desiredLeftSlideY = 0.0f;
     bool useGuardGrip = false;
     bool useSprintGrip = false;
+    float crossbowLeftOnForendOut = 1.0f;
+    float crossbowPushScaleOut = 1.0f;
 
     Vec3 rPos{};
     Vec3 rRot{};
@@ -658,21 +675,142 @@ void FPAnimator::Update(
         targetLClavE = 0.06f;
         targetLClavP = 0.24f;
 
-        // Crossbow sprint carry
-        if (sprintBlend_ > 0.01f && action_ == FPAnimAction::Idle) {
-            float spSwing = std::sin(walkPhase_) * 0.065f * sprintBlend_;
-            Vec3 rSprPos{0.18f + spSwing * 0.4f, -0.36f, 0.56f};
-            Vec3 rSprRot{-0.22f, -0.78f, 0.62f};
-            Vec3 lSprPos{-0.22f, -0.46f, 0.42f};
-            Vec3 lSprRot{0.16f, 0.48f, -0.32f};
-            rPos = LerpV(rPos, rSprPos, sprintBlend_);
-            rRot = LerpV(rRot, rSprRot, sprintBlend_);
-            lPos = LerpV(lPos, lSprPos, sprintBlend_);
-            lRot = LerpV(lRot, lSprRot, sprintBlend_);
-            targetTorso.x += 0.14f * sprintBlend_;
-            targetRPole = LerpV(targetRPole, {0.92f, -0.58f, -0.46f}, sprintBlend_);
-            targetLPole = LerpV(targetLPole, {-0.92f, -0.58f, -0.46f}, sprintBlend_);
+        // Smooth locomotion damping: cleanly damps hip walk/sprint motion to zero as ADS or Reload approaches 1.0!
+        const float adsDamp   = 1.0f - SmootherStep(0.0f, 1.0f, blockBlend_);
+        const float relDamp   = 1.0f - SmootherStep(0.0f, 1.0f, reloadBlend_);
+        const float locoDamp  = ((action_ == FPAnimAction::Idle) ? 1.0f : 0.0f) * adsDamp * relDamp;
+        const float moveW     = SmootherStep(0.0f, 1.0f, moveBlend_);
+        const float sprintW   = SmootherStep(0.0f, 1.0f, sprintBlend_) * locoDamp;
+        const float paceScale = std::clamp(0.45f + 0.67f * locoSpeed_, 0.55f, 1.15f);
+
+        const float xLag  = std::clamp((xp.massFactor - 0.70f) * 0.45f, 0.0f, 0.42f);
+        const float s1    = std::sin(walkPhase_);
+        const float s2    = std::sin(walkPhase_ * 2.0f);
+        const float c2    = std::cos(walkPhase_ * 2.0f);
+        const float s1Lag = std::sin(walkPhase_ - xLag);
+        const float c2Lag = std::cos(walkPhase_ * 2.0f - xLag * 1.4f);
+        const float bob2    = -0.5f * c2 - 0.5f;
+        const float bob2Lag = -0.5f * c2Lag - 0.5f;
+
+        // Per-model Crossbow Walk / Jog / Run locomotion (distinct weight, lag, & posture across all 6 models!)
+        const float walkHipW = moveW * paceScale * locoDamp * (1.0f - sprintW);
+        if (walkHipW > 0.005f) {
+            Vec3 wOffR{
+                s1 * xp.walkSwayAmp * walkHipW,
+                bob2Lag * xp.walkBobAmp * walkHipW,
+                s2 * (xp.walkBobAmp * 0.45f) * walkHipW
+            };
+            Vec3 wRotR{
+                c2Lag * xp.walkRotAmp * walkHipW,
+                s1Lag * (xp.walkRotAmp * 1.15f) * walkHipW,
+                -s1 * (xp.walkRotAmp * 1.35f) * walkHipW
+            };
+            // Distinct per-model Walk patrol silhouette (clears crosshair 100% & gives each crossbow unique character!)
+            switch (xp.id) {
+                case XBOW_JUNKBOW:
+                case XBOW_TOOTHPICK:
+                    // Nimble outward-canted light scout patrol
+                    wOffR.x += 0.032f * walkHipW;
+                    wOffR.y -= 0.072f * walkHipW;
+                    wRotR.x -= 0.080f * walkHipW;
+                    wRotR.y -= 0.100f * walkHipW;
+                    wRotR.z -= (0.180f + s1 * 0.018f) * walkHipW;
+                    break;
+                case XBOW_RANGER:
+                    // Crisp tactical pistol-carbine patrol
+                    wOffR.x += 0.022f * walkHipW;
+                    wOffR.y -= 0.044f * walkHipW;
+                    wRotR.x += 0.040f * walkHipW;
+                    wRotR.y += 0.080f * walkHipW;
+                    wRotR.z += 0.100f * walkHipW;
+                    break;
+                case XBOW_OLDWORLD_MK1:
+                    // Classic 2H infantry rifle low-port march
+                    wOffR.x += 0.024f * walkHipW;
+                    wOffR.y -= 0.058f * walkHipW;
+                    wRotR.x -= 0.100f * walkHipW;
+                    wRotR.y += 0.160f * walkHipW;
+                    wRotR.z += 0.120f * walkHipW;
+                    break;
+                case XBOW_OLDWORLD_MK2:
+                    // Disciplined rock-steady marksman muzzle-down stalk
+                    wRotR.x *= 0.65f;
+                    wRotR.z *= 0.65f;
+                    wOffR.x += 0.024f * walkHipW;
+                    wOffR.y -= 0.055f * walkHipW;
+                    wRotR.x -= 0.140f * walkHipW;
+                    wRotR.y += 0.080f * walkHipW;
+                    wRotR.z += 0.040f * walkHipW;
+                    break;
+                case XBOW_SPRING_BAT:
+                    // Chunky hip-slung heavy torsion breacher stomp
+                    wOffR.x += 0.045f * walkHipW;
+                    wOffR.y -= 0.092f * walkHipW;
+                    wRotR.x -= 0.060f * walkHipW;
+                    wRotR.y -= 0.120f * walkHipW;
+                    wRotR.z -= 0.220f * walkHipW;
+                    break;
+                case XBOW_EAGLES_CROSS:
+                    // Heavy barrel-down anti-materiel sniper stride
+                    wOffR.x += 0.034f * walkHipW;
+                    wOffR.y -= 0.094f * walkHipW;
+                    wRotR.x -= 0.160f * walkHipW;
+                    wRotR.y += 0.140f * walkHipW;
+                    wRotR.z += 0.080f * walkHipW;
+                    break;
+                default:
+                    break;
+            }
+            rPos += wOffR;
+            rRot += wRotR;
+            rRot.x = std::clamp(rRot.x, -1.78f, -1.28f);
+            lPos += Vec3{wOffR.x * 0.90f, wOffR.y * 0.92f, wOffR.z * 0.85f};
+            targetTorso.x += std::min(0.06f, (0.025f + 0.025f * paceScale) * moveW * locoDamp * (1.0f - sprintW));
+            targetTorso.y += s1 * 0.024f * walkHipW;
+            targetTorso.z += -s1 * 0.016f * walkHipW;
         }
+
+        // Per-model Crossbow Sprint Carry (all 6 models unique; rRot.x strictly inside [-1.78, -1.28]!)
+        if (sprintW > 0.005f) {
+            float sprBob  = bob2Lag * (xp.walkBobAmp * 1.45f);
+            float sprSway = s1 * (xp.walkSwayAmp * 1.40f);
+            float sprLagP = c2Lag * (xp.walkRotAmp * 1.10f);
+            float sprLagY = s1Lag * (xp.walkRotAmp * 1.30f);
+            float sprRoll = -s1 * (xp.walkRotAmp * 1.25f);
+
+            Vec3 rSprPos = xp.sprintRPos + Vec3{sprSway, sprBob, s2 * 0.012f};
+            Vec3 rSprRot = xp.sprintRRot + Vec3{sprLagP, sprLagY, sprRoll};
+            rSprRot.x = std::clamp(rSprRot.x, -1.78f, -1.28f);
+
+            Vec3 lSprPos = xp.sprintLPos;
+            Vec3 lSprRot = xp.sprintLRot;
+            if (xp.sprintLeftOnForend < 0.5f) {
+                // Agile 1H-sprintable crossbow (Junkbow / Toothpick / Ranger): free pumping left arm!
+                float pump = s1 * 0.095f;
+                lSprPos += Vec3{-sprSway * 0.35f, bob2 * (xp.walkBobAmp * 1.25f) + std::max(0.0f, pump) * 0.48f, pump};
+                lSprRot += Vec3{pump * 1.28f, 0.0f, -pump * 0.32f};
+                targetLClavP += pump * 0.78f * sprintW;
+            } else {
+                // Heavy / rifle 2H crossbow sprint: left hand rides smoothly on the forend!
+                lSprPos += Vec3{sprSway * 0.90f, sprBob * 0.95f, s2 * 0.010f};
+                lSprRot += Vec3{sprLagP * 0.55f, sprLagY * 0.45f, sprRoll * 0.55f};
+            }
+
+            rPos = LerpV(rPos, rSprPos, sprintW);
+            rRot = LerpV(rRot, rSprRot, sprintW);
+            rRot.x = std::clamp(rRot.x, -1.78f, -1.28f);
+            lPos = LerpV(lPos, lSprPos, sprintW);
+            lRot = LerpV(lRot, lSprRot, sprintW);
+            targetTorso.x = std::min(0.18f, targetTorso.x + (xp.sprintTorsoPitch + c2 * 0.014f) * sprintW);
+            targetTorso.y += (xp.sprintTorsoYaw + s1 * 0.045f) * sprintW;
+            targetTorso.z += -s1 * 0.025f * sprintW;
+            targetRPole = LerpV(targetRPole, xp.sprintRPole, sprintW);
+            targetLPole = LerpV(targetLPole, xp.sprintLPole, sprintW);
+        }
+
+        // Crossbow sprint left-hand forend lock & 1P forward push scale (exported on pose_!)
+        crossbowLeftOnForendOut = 1.0f + (xp.sprintLeftOnForend - 1.0f) * sprintW;
+        crossbowPushScaleOut    = 1.0f + (xp.sprintPushScale    - 1.0f) * sprintW;
 
         // Crossbow iron-sights / enclosed optical scope ADS
         if (blockBlend_ > 0.01f && action_ == FPAnimAction::Idle) {
@@ -682,6 +820,25 @@ void FPAnimator::Update(
             rRot = LerpV(rRot, xp.adsRRot, blockBlend_);
             lPos = LerpV(lPos, xp.adsLPos + scopeDrop, blockBlend_);
             lRot = LerpV(lRot, xp.adsLRot, blockBlend_);
+            // Subtle residual ADS walk bob scaled by xp.adsWalkDamp * xp.massFactor (zero when stationary!)
+            if (moveW > 0.005f && relDamp > 0.01f) {
+                float adsWalkW = moveW * std::clamp(0.45f + 0.55f * locoSpeed_, 0.50f, 1.0f)
+                               * blockBlend_ * relDamp * xp.adsWalkDamp * xp.massFactor;
+                Vec3 adsBobP{
+                    s1 * 0.009f * adsWalkW,
+                    bob2 * 0.008f * adsWalkW,
+                    s2 * 0.004f * adsWalkW
+                };
+                Vec3 adsBobR{
+                    c2Lag * 0.012f * adsWalkW,
+                    s1Lag * 0.010f * adsWalkW,
+                    -s1 * 0.012f * adsWalkW
+                };
+                rPos += adsBobP;
+                lPos += adsBobP * 0.92f;
+                rRot += adsBobR;
+                rRot.x = std::clamp(rRot.x, -1.78f, -1.28f);
+            }
             targetRPole = LerpV(targetRPole, {0.58f, -0.82f, -0.20f}, blockBlend_);
             targetLPole = LerpV(targetLPole, {-0.46f, -0.86f, 0.04f}, blockBlend_);
             targetTorso.y += 0.14f * blockBlend_;
@@ -789,12 +946,15 @@ void FPAnimator::Update(
                 break;
         }
 
-        // Crossbow forestock support (disabled during reload/draw/sheathe)
+        // Crossbow forestock support (disabled during reload/draw/sheathe; gated by lerp(1, xp.sprintLeftOnForend, sprintW)!)
         if (reloadBlend_ < 0.15f && action_ != FPAnimAction::SheatheWeapon && action_ != FPAnimAction::DrawWeapon) {
-            Vec3 hipStockOff = xp.hipLPos - xp.hipRPos;
-            Vec3 adsStockOff = xp.adsLPos - xp.adsRPos;
-            Vec3 stockOff = LerpV(hipStockOff, adsStockOff, blockBlend_);
-            lPos = LerpV(lPos, rPos + stockOff, 0.92f * (1.0f - reloadBlend_));
+            Vec3 hipStockOff   = xp.hipLPos - xp.hipRPos;
+            Vec3 sprStockOff   = xp.sprintLPos - xp.sprintRPos;
+            Vec3 carryStockOff = LerpV(hipStockOff, sprStockOff, sprintW);
+            Vec3 adsStockOff   = xp.adsLPos - xp.adsRPos;
+            Vec3 stockOff      = LerpV(carryStockOff, adsStockOff, blockBlend_);
+            float stockLockW   = 0.92f * (1.0f - reloadBlend_) * crossbowLeftOnForendOut;
+            lPos = LerpV(lPos, rPos + stockOff, stockLockW);
         }
     } else {
         // ---- GIGA MELEE CHOREOGRAPHY PIPELINE (ALL 9 ARCHETYPES, BESPOKE COMBOS, DRAWN SPRINTS, 3D GRIP IK!) ----
@@ -813,7 +973,7 @@ void FPAnimator::Update(
 
         if (action_ == FPAnimAction::Idle) {
             if (moveBlend_ > 0.01f || sprintBlend_ > 0.01f) {
-                EvalDrawnSprintPose(static_cast<int>(meleeArch), walkPhase_, moveBlend_, sprintBlend_, strafeInput, choreo);
+                EvalDrawnSprintPose(static_cast<int>(meleeArch), walkPhase_, moveBlend_, sprintBlend_, strafeInput, choreo, locoSpeed_);
             }
             if (blockBlend_ > 0.01f) {
                 EvalWeaponGuardPose(static_cast<int>(meleeArch), blockBlend_, isParryWindow, breathPhase_, choreo);
@@ -1116,6 +1276,8 @@ void FPAnimator::Update(
     pose_.leftHandSlideY = isCrossbow ? 0.0f : smoothLeftSlideY_;
     pose_.useGuardGrip = !isCrossbow && useGuardGrip;
     pose_.useSprintGrip = !isCrossbow && useSprintGrip;
+    pose_.crossbowSprintLeftOnForend = isCrossbow ? crossbowLeftOnForendOut : 1.0f;
+    pose_.crossbowSprintPushScale    = isCrossbow ? crossbowPushScaleOut    : 1.0f;
     pose_.leftArmRobotic = weapon.leftArmRobotic;
     pose_.rightArmRobotic = weapon.rightArmRobotic;
     pose_.isHiver = weapon.isHiver;

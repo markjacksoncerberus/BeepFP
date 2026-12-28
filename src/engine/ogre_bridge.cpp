@@ -29,6 +29,7 @@ using FnOldBoneSetManual   = void (*)(void*, bool);
 using FnOldNodeSetScale3f  = void (*)(void*, float, float, float);
 using FnOldNodeSetBool     = void (*)(void*, bool);
 using FnOldNodeGetPos      = const Vec3* (*)(void*);
+using FnOldNodeGetParent   = void* (*)(void*);
 using FnOldNodeSetPos3f    = void (*)(void*, float, float, float);
 using FnOldNodeGetOri      = const Quat* (*)(void*);
 using FnOldNodeSetOri4f    = void (*)(void*, float, float, float, float);
@@ -82,6 +83,9 @@ struct OgreFns {
     FnOldNodeGetPos      oldNodeGetDerPos = nullptr;
     FnOldNodeGetOri      oldNodeGetDerOri = nullptr;
     FnOldNodeGetPos      oldNodeGetDerScale = nullptr;
+    FnOldNodeGetParent   oldNodeGetParent = nullptr;
+    FnOldNodeGetPos      oldBoneGetPosSize = nullptr;
+    FnOldNodeGetPos      oldBoneGetSize = nullptr;
     FnOldNodeRotateQ     oldNodeRotateQ = nullptr;
     FnOldNodeNeedUpd     oldNodeNeedUpd = nullptr;
     FnOldNodeResetInit   oldNodeResetInit = nullptr;
@@ -156,6 +160,9 @@ bool OgreBridge::Init() {
     Resolve(mod, g_fn.oldNodeGetDerPos,        "?_getDerivedPosition@OldNode@Ogre@@UEBAAEBVVector3@2@XZ");
     Resolve(mod, g_fn.oldNodeGetDerOri,        "?_getDerivedOrientation@OldNode@Ogre@@UEBAAEBVQuaternion@2@XZ");
     Resolve(mod, g_fn.oldNodeGetDerScale,      "?_getDerivedScale@OldNode@Ogre@@UEBAAEBVVector3@2@XZ");
+    Resolve(mod, g_fn.oldNodeGetParent,        "?getParent@OldNode@Ogre@@UEBAPEAV12@XZ");
+    Resolve(mod, g_fn.oldBoneGetPosSize,       "?getBonePositionalSize@OldBone@Ogre@@QEBAAEBVVector3@2@XZ");
+    Resolve(mod, g_fn.oldBoneGetSize,          "?getBoneSize@OldBone@Ogre@@QEBAAEBVVector3@2@XZ");
     Resolve(mod, g_fn.oldNodeRotateQ,          "?rotate@OldNode@Ogre@@UEAAXAEBVQuaternion@2@W4TransformSpace@12@@Z");
     Resolve(mod, g_fn.oldNodeNeedUpd,          "?needUpdate@OldNode@Ogre@@UEAAX_N@Z");
     Resolve(mod, g_fn.oldNodeResetInit,        "?resetToInitialState@OldNode@Ogre@@UEAAXXZ");
@@ -367,6 +374,22 @@ Quat OgreBridge::OldNodeGetDerivedOrientation(void* oldNode) const {
 Vec3 OgreBridge::OldNodeGetDerivedScale(void* oldNode) const {
     if (!IsValidPtr(oldNode) || !g_fn.oldNodeGetDerScale) return {1.0f, 1.0f, 1.0f};
     const Vec3* s = g_fn.oldNodeGetDerScale(oldNode);
+    return (IsValidPtr(s) && s->IsFinite()) ? *s : Vec3{1.0f, 1.0f, 1.0f};
+}
+
+void* OgreBridge::OldNodeGetParent(void* oldNode) const {
+    return (IsValidPtr(oldNode) && g_fn.oldNodeGetParent) ? g_fn.oldNodeGetParent(oldNode) : nullptr;
+}
+
+Vec3 OgreBridge::OldBoneGetPositionalSize(void* oldBone) const {
+    if (!IsValidPtr(oldBone) || !g_fn.oldBoneGetPosSize) return {1.0f, 1.0f, 1.0f};
+    const Vec3* s = g_fn.oldBoneGetPosSize(oldBone);
+    return (IsValidPtr(s) && s->IsFinite()) ? *s : Vec3{1.0f, 1.0f, 1.0f};
+}
+
+Vec3 OgreBridge::OldBoneGetSize(void* oldBone) const {
+    if (!IsValidPtr(oldBone) || !g_fn.oldBoneGetSize) return {1.0f, 1.0f, 1.0f};
+    const Vec3* s = g_fn.oldBoneGetSize(oldBone);
     return (IsValidPtr(s) && s->IsFinite()) ? *s : Vec3{1.0f, 1.0f, 1.0f};
 }
 

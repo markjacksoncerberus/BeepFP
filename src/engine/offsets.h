@@ -310,9 +310,11 @@ namespace Off {
     constexpr uintptr_t SWORD_BLUNT_DAMAGE     = 0x244; // float
 
     // CharStats (verified against docs/ref_headers/CharStats.h)
-    constexpr uintptr_t STATS_BONUS_ATTACK     = 0x20;  // int
-    constexpr uintptr_t STATS_BONUS_UNARMED    = 0x2C;  // int
-    constexpr uintptr_t STATS_STRENGTH         = 0x80;  // float
+    constexpr uintptr_t STATS_BONUS_ATTACK      = 0x20;  // int
+    constexpr uintptr_t STATS_BONUS_UNARMED     = 0x2C;  // int
+    constexpr uintptr_t STATS_BONUS_PERCEPTION  = 0x30;  // int
+    constexpr uintptr_t STATS_SKILL_MULT_RANGED = 0x50;  // float
+    constexpr uintptr_t STATS_STRENGTH          = 0x80;  // float
     constexpr uintptr_t STATS_DEXTERITY        = 0x88;  // float
     constexpr uintptr_t STATS_PERCEPTION       = 0x8C;  // float
     constexpr uintptr_t STATS_TOUGHNESS        = 0x90;  // float
@@ -327,6 +329,7 @@ namespace Off {
     constexpr uintptr_t STATS_ROBOTICS         = 0xDC;  // float
     constexpr uintptr_t STATS_SCIENCE          = 0xE0;  // float
     constexpr uintptr_t STATS_DODGE            = 0xF0;  // float
+    constexpr uintptr_t STATS_FRIENDLY_FIRE    = 0xF4;  // float (Precision Shooting)
     constexpr uintptr_t STATS_KATANAS          = 0xF8;  // float
     constexpr uintptr_t STATS_SABRES           = 0xFC;  // float
     constexpr uintptr_t STATS_HACKERS          = 0x100; // float

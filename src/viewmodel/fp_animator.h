@@ -84,6 +84,10 @@ struct FPViewmodelPose {
     bool  useGuardGrip = false;
     bool  useSprintGrip = false;
 
+    // Per-model Crossbow Sprint Carry Drivers (consumed by FPViewmodel!)
+    float crossbowSprintLeftOnForend = 1.0f; // 0 = agile 1H sprint w/ free left arm, 1 = 2H locked on forend
+    float crossbowSprintPushScale = 1.0f;    // Scales 1P forward push during sprint (e.g. 0.45 on Eagle's Cross)
+
     // Dynamic shader/visual & camera-coupled micro-weight parameters
     float bloodStain = 0.0f;  // 0..1 blood coating on blade/fists
     float glowPulse = 0.0f;   // 0..1 parry/clash/heavy-charge sheen
@@ -176,7 +180,8 @@ public:
         float swayMult = 1.0f,
         bool enclosedScopeActive = false,
         float heavyChargeFrac = 0.0f,
-        HealAnimMode healMode = HealAnimMode::None);
+        HealAnimMode healMode = HealAnimMode::None,
+        float locoSpeed = 0.82f);
 
     const FPViewmodelPose& GetPose() const { return pose_; }
     bool IsActionActive() const {
@@ -240,6 +245,7 @@ private:
     float walkPhase_ = 0.0f;
     float moveBlend_ = 0.0f;
     float sprintBlend_ = 0.0f;
+    float locoSpeed_ = 0.82f;
     float blockBlend_ = 0.0f;
     float heavyChargeBlend_ = 0.0f;
     float reloadBlend_ = 0.0f;

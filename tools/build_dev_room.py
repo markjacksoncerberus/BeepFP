@@ -4,17 +4,19 @@ BeepFP Dev Testing Room & Firing Range Save Builder (`BeepFP_DevRoom`)
 
 Generates a clean, flat, quiet, reproducible Kenshi save derived from `BeepFP_dev`
 (NEVER modifying `BeepFP_dev`!) located on the billiard-table-flat Sinkuun desert
-mesa (zone 37.6, Y = 1484.62, 0.000m elevation variance over the 75m shooting lane):
+mesa (zone 37.6, Y = 1484.62, 0.000m elevation variance across the 95m shooting lane):
   - Player armed with Masterwork Ranger + Edge Type 3 Katana + Large Backpack
     pre-stocked with all 4 bolt types & medical/repair kits, plus testing stats.
   - 46 ground armory items laid out in a spacious U-shape flanking the firing lane
-    (>= 1.1m spacing everywhere, zero overlap, 100% clear sightline to all 4 dummies):
+    (>= 1.1m spacing everywhere, zero overlap, 100% clear sightline to all 8 dummies):
       * Front Row 1 (2.2m ahead): All 7 Masterwork Crossbows
       * Front Row 2 (3.3m ahead): All 4 Bolt Packs (x2 each) + Large Backpack + Med/Repair Kits
       * Right Flank (-X, 3 racks): Katanas & Short Blades (6), Sabres (5), Hackers/Cleavers (5)
       * Left Flank  (+X, 3 racks): Heavy Weapons (3), Polearms (5), Blunt/Clubs (4)
-  - 4 calibrated stationary target dummies (Starving Bandits_0 platoon) at exact
-    8m, 18m, 35m, and 60m downrange in staggered unobstructed firing lanes.
+  - 8 calibrated stationary multi-distance & mixed-race target dummies (Starving Bandits_0
+    platoon) at 15m, 30m, 55m, and 85m in staggered unobstructed firing lanes:
+      * Slender 0.78x Hivers, standard 1.00x Humans, tall broad 1.18x Shek,
+        durable 1.20x Skeletons, and a towering 1.55x Heavy Boss dummy.
 
 Usage:
     python3 tools/build_dev_room.py
@@ -70,7 +72,7 @@ DUMMY_FACTION_SID = "1305-gamedata.base"
 # Verified FCS Item Definitions (gamedata.base / Newwworld / Dialogue / rebirth)
 # =============================================================================
 CROSSBOWS = [
-    ("Tooth Pick",       "66534-Newwworld.mod", "66533-Newwworld.mod"),
+    ("Toothpick",        "66534-Newwworld.mod", "66533-Newwworld.mod"),
     ("Junkbow",          "95724-Dialogue.mod",  "66533-Newwworld.mod"),
     ("Ranger",           "66169-Newwworld.mod", "66170-Newwworld.mod"),
     ("Oldworld Bow MkI", "65870-rebirth.mod",   "53644-rebirth.mod"),
@@ -152,7 +154,7 @@ LARGE_BACKPACK = ("Large Backpack", "1012-gamedata.base", "686-gamedata.base", 4
 ADV_FIRST_AID  = ("Advanced First Aid Kit", "1359-gamedata.base", "5263-lanterns_otto.mod", 1, 1000.0)
 SKEL_REPAIR    = ("Skeleton Repair Kit", "18020-gamedata.base", "5263-lanterns_otto.mod", 12, 500.0)
 
-# Calibrated firing range dummies along +Z with slight angular stagger so all 4 lanes are unobstructed
+# Calibrated firing range dummies along +Z with >= 4.5 deg angular stagger so all 8 lanes are unobstructed
 def _lane_pos(dist_m: float, angle_deg: float) -> Tuple[float, float, float]:
     dist_u = dist_m * 10.0
     rad = math.radians(angle_deg)
@@ -163,12 +165,94 @@ def _lane_pos(dist_m: float, angle_deg: float) -> Tuple[float, float, float]:
     )
 
 
+# Verified official Kenshi race & head SIDs (from gamedata.base / rebirth.mod) + body morph presets:
+#   - Hiver Worker / Prince: slender/short 0.78x hitbox
+#   - Greenlander Human:     standard 1.00x hitbox
+#   - Shek Warrior:          tall & broad 1.18x hitbox
+#   - Skeleton:              durable 1.20x robotic frame (200 HP limbs)
+#   - Heavy Boss (Shek):     towering 1.55x boss hitbox (200 HP limbs)
+RACE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "hiver_worker": {
+        "race_sid": "18960-gamedata.base",
+        "head_sid": "18919-small_changes_otto.mod",
+        "limb_hp": 75.0,
+        "wear_pants": True,
+        "morphs": {
+            "Height": 78.0, "Frame": 80.0, "Shoulders": 80.0, "Chest": 78.0,
+            "Arm bulk": 76.0, "Legs bulk": 78.0, "Leg length": 92.0,
+            "Waist": 80.0, "Stomach": 80.0, "Head size": 92.0,
+        },
+    },
+    "hiver_prince": {
+        "race_sid": "5346-stick_people.mod",
+        "head_sid": "5347-stick_people.mod",
+        "limb_hp": 80.0,
+        "wear_pants": True,
+        "morphs": {
+            "Height": 78.0, "Frame": 82.0, "Shoulders": 82.0, "Chest": 80.0,
+            "Arm bulk": 78.0, "Legs bulk": 80.0, "Leg length": 94.0,
+            "Waist": 82.0, "Stomach": 82.0, "Head size": 94.0,
+        },
+    },
+    "human": {
+        "race_sid": "17-gamedata.quack",
+        "head_sid": "5341-chareditor.mod",
+        "limb_hp": 100.0,
+        "wear_pants": True,
+        "morphs": {
+            "Height": 100.0, "Frame": 100.0, "Shoulders": 100.0, "Chest": 100.0,
+            "Arm bulk": 100.0, "Legs bulk": 100.0, "Leg length": 100.0,
+            "Waist": 100.0, "Stomach": 100.0, "Head size": 100.0,
+        },
+    },
+    "shek": {
+        "race_sid": "5276-chareditor.mod",
+        "head_sid": "5343-chareditor.mod",
+        "limb_hp": 125.0,
+        "wear_pants": True,
+        "morphs": {
+            "Height": 118.0, "Frame": 118.0, "Shoulders": 122.0, "Chest": 120.0,
+            "Arm bulk": 122.0, "Legs bulk": 118.0, "Leg length": 106.0,
+            "Waist": 112.0, "Stomach": 112.0, "Head size": 106.0,
+        },
+    },
+    "skeleton": {
+        "race_sid": "17946-stick_people.mod",
+        "head_sid": "5347-stick_people.mod",
+        "limb_hp": 200.0,
+        "wear_pants": False,
+        "morphs": {
+            "Height": 120.0, "Frame": 116.0, "Shoulders": 118.0, "Chest": 116.0,
+            "Arm bulk": 116.0, "Legs bulk": 116.0, "Leg length": 108.0,
+            "Waist": 108.0, "Stomach": 108.0, "Head size": 104.0,
+        },
+    },
+    "heavy_boss": {
+        "race_sid": "5276-chareditor.mod",
+        "head_sid": "5343-chareditor.mod",
+        "limb_hp": 200.0,
+        "wear_pants": True,
+        "morphs": {
+            "Height": 155.0, "Frame": 145.0, "Shoulders": 150.0, "Chest": 148.0,
+            "Arm bulk": 150.0, "Legs bulk": 145.0, "Leg length": 115.0,
+            "Waist": 135.0, "Stomach": 135.0, "Head size": 125.0,
+        },
+    },
+}
+
+# 8 staggered, unobstructed multi-distance & mixed-race lanes (15m, 30m, 55m, 85m).
+# Angles span -16.0 deg .. +18.5 deg with >= 4.5 deg separation and 0.000m terrain variance!
+# Names match DevRangeController::ParseNominalRangeMeters() ("Range Dummy <N>m (<Tag>)").
 RANGE_DUMMIES = [
-    # (name, dist_m, pos, is_leader, handle_serial)
-    ("Range Dummy 8m",  8.0,  _lane_pos(8.0,  -16.0), True,  1100001008),
-    ("Range Dummy 18m", 18.0, _lane_pos(18.0,  -6.0), False, 1100001018),
-    ("Range Dummy 35m", 35.0, _lane_pos(35.0,  +6.0), False, 1100001035),
-    ("Range Dummy 60m", 60.0, _lane_pos(60.0, +14.0), False, 1100001060),
+    # (name, dist_m, pos, is_leader, handle_serial, preset_key)
+    ("Range Dummy 15m (Hiver)",    15.0, _lane_pos(15.0, -16.0), True,  1100001015, "hiver_worker"),
+    ("Range Dummy 30m (Human)",    30.0, _lane_pos(30.0, -11.0), False, 1100001030, "human"),
+    ("Range Dummy 55m (Hiver)",    55.0, _lane_pos(55.0,  -6.0), False, 1100001055, "hiver_prince"),
+    ("Range Dummy 85m (Skel)",     85.0, _lane_pos(85.0,  -1.5), False, 1100001085, "skeleton"),
+    ("Range Dummy 85m (Boss)",     85.0, _lane_pos(85.0,  +3.5), False, 1100001086, "heavy_boss"),
+    ("Range Dummy 55m (Shek)",     55.0, _lane_pos(55.0,  +8.5), False, 1100001056, "shek"),
+    ("Range Dummy 30m (Skel)",     30.0, _lane_pos(30.0, +13.5), False, 1100001031, "skeleton"),
+    ("Range Dummy 15m (Human)",    15.0, _lane_pos(15.0, +18.5), False, 1100001016, "human"),
 ]
 
 
@@ -540,7 +624,7 @@ def build_quick_save(src_path: str, dst_path: str) -> Tuple[int, int]:
             set_kv(r["ints"], "hometownCS", 0)
             set_kv(r["ints"], "hometownI", 0)
             set_kv(r["ints"], "hometownS", 0)
-            set_kv(r["vec3s"], "position", (ORIGIN_X, SPAWN_Y, ORIGIN_Z + 180.0))
+            set_kv(r["vec3s"], "position", (ORIGIN_X, SPAWN_Y, ORIGIN_Z + 300.0))
             set_kv(r["strs"], "basetown", "")
             set_kv(r["strs"], "currentPackage", "")
             set_kv(r["strs"], "map area name", DEV_BIOME_NAME)
@@ -700,7 +784,7 @@ def build_player_platoon(src_path: str, dst_path: str) -> None:
 
 
 # =============================================================================
-# Step 3: Build platoon/Starving Bandits_0.platoon (4 Stationary Range Dummies)
+# Step 3: Build platoon/Starving Bandits_0.platoon (8 Multi-Distance Mixed-Race Range Dummies)
 # =============================================================================
 def build_dummy_platoon(
     template_platoon_path: str,
@@ -708,12 +792,12 @@ def build_dummy_platoon(
     handle_c: int,
     handle_cs: int,
 ) -> None:
-    # Clone exact engine-generated human NPC state schemas from Vagrants_0.platoon's first character!
+    # Clone exact engine-generated NPC state schemas from Vagrants_0.platoon!
     _, tpl_recs, _ = parse_save_fcs(template_platoon_path)
     by_sid = {r["sid"]: r for r in tpl_recs}
     tpl_list = next(r for r in tpl_recs if r["type"] == 30)
-    # Use the first character entry as schema template (types 36, 67, 41, 57, 25, 66)
-    _, tpl_char_base, _, _, tpl_state_sids = tpl_list["insts"][1]  # 'Bar Thug' (male) or [0]
+    # Use the second character entry as schema template (types 36, 67, 41, 57, 25, 66)
+    _, tpl_char_base, _, _, tpl_state_sids = tpl_list["insts"][1]
     tpl_by_type = {by_sid[s]["type"]: by_sid[s] for s in tpl_state_sids}
 
     platoon_list = make_empty_record(30, 1, "0", "1--INGAME")
@@ -725,19 +809,23 @@ def build_dummy_platoon(
     # Facing -Z (looking directly back at the player): 180 deg around +Y -> (w=0, x=0, y=1, z=0)
     FACE_PLAYER_QUAT = (0.0, 0.0, 1.0, 0.0)
 
-    for idx, (dname, _dist_m, dpos, is_leader, h_serial) in enumerate(RANGE_DUMMIES, start=1):
+    for idx, (dname, _dist_m, dpos, is_leader, h_serial, preset_key) in enumerate(RANGE_DUMMIES, start=1):
+        preset = RACE_PRESETS[preset_key]
         inst_id = f"{next_id}--INGAME"
         next_id += 1
 
-        # Appearance (type 66)
+        # Appearance (type 66): real Kenshi race SID, race-matched head SID & body morph scales
         r_app = copy.deepcopy(tpl_by_type[66])
         r_app["id"] = next_id
         r_app["sid"] = f"{next_id}--INGAME"
         set_kv(r_app["bools"], "sex female", 0)
-        set_kv(r_app["strs"], "head", "5349-chareditor.mod")
+        set_kv(r_app["strs"], "head", preset["head_sid"])
         set_kv(r_app["strs"], "hair style", "")
         set_kv(r_app["strs"], "beard", "")
         set_kv(r_app["strs"], "idle stance", "idle_stand_normal")
+        r_app["extras"] = [("race", [(preset["race_sid"], (0, 0, 0))])]
+        for mkey, mval in preset["morphs"].items():
+            set_kv(r_app["floats"], mkey, float(mval))
         next_id += 1
 
         # Stats (type 25)
@@ -754,7 +842,8 @@ def build_dummy_platoon(
             set_kv(r_stats["floats"], sk, val)
         next_id += 1
 
-        # Medical (type 57) — 100% healthy, 100 HP per limb
+        # Medical (type 57) — 100% healthy with authentic race limb HP
+        limb_hp = float(preset["limb_hp"])
         r_med = copy.deepcopy(tpl_by_type[57])
         r_med["id"] = next_id
         r_med["sid"] = f"{next_id}--INGAME"
@@ -765,22 +854,25 @@ def build_dummy_platoon(
         set_kv(r_med["floats"], "hung", 3.0)
         set_kv(r_med["floats"], "KO", 0.0)
         for p in range(7):
-            set_kv(r_med["floats"], f"flesh{p}", 100.0)
+            set_kv(r_med["floats"], f"flesh{p}", limb_hp)
             set_kv(r_med["floats"], f"stun{p}", 0.0)
             set_kv(r_med["floats"], f"wear{p}", 0.0)
             set_kv(r_med["floats"], f"bandage{p}", 0.0)
         next_id += 1
 
-        # Inventory container (type 41) + simple clothes + Katana for sparring mode
+        # Inventory container (type 41) + simple clothes (organic races) + Katana for sparring mode
         r_inv = make_empty_record(41, next_id, "0", f"{next_id}--INGAME")
         next_id += 1
 
-        # Pants (light cargo pants, clearly visible limbs & torso)
-        r_pants = make_inventory_item_record(
-            next_id, "18911-gamedata.base", "18910-gamedata.base", "", "legs",
-            6, 0, 0, level=20, quality=100.0, charges=1.0,
-        )
-        next_id += 1
+        inv_items: List[Dict[str, Any]] = []
+        if preset["wear_pants"]:
+            # Pants (light cargo pants, clearly visible limbs & torso)
+            r_pants = make_inventory_item_record(
+                next_id, "18911-gamedata.base", "18910-gamedata.base", "", "legs",
+                6, 0, 0, level=20, quality=100.0, charges=1.0,
+            )
+            next_id += 1
+            inv_items.append(r_pants)
 
         # Katana in 'back' slot (Catun No.2, ready when user toggles Dummies Fight Back ON!)
         r_weap = make_inventory_item_record(
@@ -788,10 +880,11 @@ def build_dummy_platoon(
             5, 0, 0, level=35, quality=100.0, charges=1.0,
         )
         next_id += 1
+        inv_items.append(r_weap)
 
         r_inv["insts"] = [
-            ("1", r_pants["sid"], (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), []),
-            ("2", r_weap["sid"],  (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), []),
+            (str(i), it["sid"], (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), [])
+            for i, it in enumerate(inv_items, start=1)
         ]
 
         # AI (type 67)
@@ -835,7 +928,7 @@ def build_dummy_platoon(
         ]
         platoon_list["insts"].append((inst_id, tpl_char_base, dpos, FACE_PLAYER_QUAT, state_sids))
 
-        out_records.extend([r_char, r_ai, r_inv, r_pants, r_weap, r_med, r_stats, r_app])
+        out_records.extend([r_char, r_ai, r_inv] + inv_items + [r_med, r_stats, r_app])
 
     out_records.append(platoon_list)
     last_id = max(r["id"] for r in out_records)
@@ -1051,6 +1144,19 @@ def _verify_terrain_clearance(
         assert 0.10 <= clearance <= 1.00, (
             f"Dummy '{label}' bad terrain clearance: pos_y={pos[1]:.2f}, terrain_y={ty:.2f}"
         )
+
+    # Also verify unobstructed flat Sinkuun Plateau clearance all the way out to 95m downrange!
+    for probe_m in (15.0, 30.0, 55.0, 75.0, 85.0, 95.0):
+        for ang_deg in (-8.0, -4.0, 0.0, +4.0, +8.0, +14.0, +18.0):
+            px, py, pz = _lane_pos(probe_m, ang_deg)
+            ty = sample_y(px, pz)
+            all_ys.append(ty)
+            clearance = py - ty
+            assert 0.10 <= clearance <= 1.00, (
+                f"95m range probe ({probe_m:.0f}m @ {ang_deg:+.0f}deg) bad clearance: "
+                f"pos_y={py:.2f}, terrain_y={ty:.2f}"
+            )
+
     range_var_m = (max(all_ys) - min(all_ys)) * 0.1
     assert range_var_m <= 0.010, f"Firing range terrain variance too high: {range_var_m:.4f}m"
     return armory_var_m, range_var_m
@@ -1098,8 +1204,17 @@ def verify_dev_room_save(save_dir: str) -> Tuple[int, float, float, float]:
         dx = pos[0] - ORIGIN_X
         dz = pos[2] - ORIGIN_Z
         dist_m = math.hypot(dx, dz) * 0.1
-        assert 7.9 <= dist_m <= 60.1, f"Unexpected dummy range {dist_m}m"
+        assert 14.9 <= dist_m <= 85.1, f"Unexpected dummy range {dist_m}m"
         dummy_positions.append((RANGE_DUMMIES[idx_d][0], pos))
+
+    # Verify angular separation between all firing lanes (>= 4.0 deg so sightlines never overlap!)
+    lane_angles = sorted(
+        math.degrees(math.atan2(pos[0] - ORIGIN_X, pos[2] - ORIGIN_Z))
+        for _, pos in dummy_positions
+    )
+    for i in range(len(lane_angles) - 1):
+        sep = lane_angles[i + 1] - lane_angles[i]
+        assert sep >= 4.0, f"Firing lanes overlap/too close: {sep:.2f} deg"
 
     # 4. Verify zone.37.6.zone
     z_path = os.path.join(save_dir, "zone", f"zone.{DEV_ZONE_X}.{DEV_ZONE_Z}.zone")
@@ -1141,7 +1256,7 @@ def verify_dev_room_save(save_dir: str) -> Tuple[int, float, float, float]:
                 f"Item '{label}' too close ({dd_m:.2f}m) to {dname}"
             )
 
-    # 6. Verify 100% of referenced FCS SIDs exist across the 4 official base/mod files
+    # 6. Verify 100% of referenced FCS SIDs (items, races, heads) exist across the 4 official base/mod files
     game_sids = _load_game_fcs_sids(KENSHI_DATA)
     checked_sids = set()
     for rec in z_recs + p_recs + d_recs:
@@ -1151,6 +1266,16 @@ def verify_dev_room_save(save_dir: str) -> Tuple[int, float, float, float]:
                 if val:
                     assert val in game_sids, f"Missing FCS SID in game data: {key}='{val}'"
                     checked_sids.add(val)
+        elif rec["type"] == 66:
+            head_sid = get_kv(rec["strs"], "head", "")
+            if head_sid:
+                assert head_sid in game_sids, f"Missing head FCS SID in game data: '{head_sid}'"
+                checked_sids.add(head_sid)
+            for ename, refs in rec["extras"]:
+                if ename == "race":
+                    for rsid, _ in refs:
+                        assert rsid in game_sids, f"Missing race FCS SID in game data: '{rsid}'"
+                        checked_sids.add(rsid)
 
     # 7. Verify terrain clearance for player spawn, all ground items, and all dummies
     armory_var_m, range_var_m = _verify_terrain_clearance(item_positions, dummy_positions)
@@ -1205,9 +1330,10 @@ def main() -> int:
     print(f"  Verification  : 100% binary round-trip | {verified_sids} unique FCS SIDs OK (0 missing)")
     print(f"  Spacing/Flat  : min_item_spacing={min_spacing_m:.2f}m | armory_var={armory_var_m:.4f}m | range_var={range_var_m:.4f}m")
     print(f"  Dummies       : {len(RANGE_DUMMIES)} in platoon/{DUMMY_PLATOON_NAME}.platoon")
-    for nm, dm, pos, _, _ in RANGE_DUMMIES:
+    for nm, dm, pos, _, _, preset_key in RANGE_DUMMIES:
         actual_m = math.hypot(pos[0] - ORIGIN_X, pos[2] - ORIGIN_Z) * 0.1
-        print(f"    - {nm:16s} @ ({pos[0]:8.2f}, {pos[1]:.2f}, {pos[2]:10.2f})  dist={actual_m:.2f}m")
+        ang_deg = math.degrees(math.atan2(pos[0] - ORIGIN_X, pos[2] - ORIGIN_Z))
+        print(f"    - {nm:26s} [{preset_key:12s}] @ ({pos[0]:8.2f}, {pos[1]:.2f}, {pos[2]:10.2f})  dist={actual_m:5.2f}m  ang={ang_deg:+5.1f}deg")
     print(f"  Ground Armory ({len(manifest)} items in zone/zone.{DEV_ZONE_X}.{DEV_ZONE_Z}.zone):")
     cur_sec = None
     for sec, nm, bsid, pos in manifest:

@@ -77,6 +77,26 @@ struct CrossbowModelProfile {
     Vec3  stringLatchLocal{-1.02f,  1.07f,  0.01f};
     Vec3  boltSeatLocal   {-1.25f,  2.80f,  0.01f};
     Vec3  forendGripLocal {-0.15f,  2.35f,  0.01f};
+    Vec3  muzzleTipLocal  {-0.96f,  6.24f,  0.01f};
+
+    // Per-model physical weight & bespoke Walk / Jog / Run / Sprint locomotion parameters
+    float massFactor           = 0.85f;
+    float walkStrideFreq       = 7.0f;
+    float sprintStrideFreq     = 11.4f;
+    float walkBobAmp           = 0.016f;
+    float walkSwayAmp          = 0.018f;
+    float walkRotAmp           = 0.028f;
+    float adsWalkDamp          = 0.22f;
+    float sprintLeftOnForend   = 1.0f; // 0 = agile 1H sprint w/ free pumping left arm, 1 = 2H locked on forend
+    float sprintPushScale      = 0.85f;
+    Vec3  sprintRPos{};
+    Vec3  sprintRRot{};
+    Vec3  sprintLPos{};
+    Vec3  sprintLRot{};
+    Vec3  sprintRPole{0.84f, -0.72f, -0.36f};
+    Vec3  sprintLPole{-0.82f, -0.72f, -0.36f};
+    float sprintTorsoPitch     = 0.14f;
+    float sprintTorsoYaw       = 0.00f;
 };
 
 namespace detail {
@@ -177,7 +197,25 @@ inline const CrossbowModelProfile& GetCrossbowProfile(CrossbowModelId id) {
             /*strRest*/  {-1.02f,  4.42f,  0.01f},
             /*strLatch*/ {-1.02f,  1.07f,  0.01f},
             /*boltSeat*/ {-1.25f,  2.80f,  0.01f},
-            /*foreGrip*/ {-0.15f,  2.35f,  0.01f}
+            /*foreGrip*/ {-0.15f,  2.35f,  0.01f},
+            /*muzTip*/   {-0.96f,  6.24f,  0.01f},
+            /*mass*/      0.76f,
+            /*walkFreq*/  7.40f,
+            /*sprFreq*/  12.00f,
+            /*walkBob*/   0.018f,
+            /*walkSway*/  0.022f,
+            /*walkRot*/   0.036f,
+            /*adsDamp*/   0.28f,
+            /*sprLFore*/  0.00f, // Agile 1H scrap-pistol sprint w/ free pumping left arm!
+            /*sprPush*/   0.90f,
+            /*sprRPos*/  { 0.255f, -0.340f, 0.345f},
+            /*sprRRot*/  {-1.660f, -0.260f,-0.180f},
+            /*sprLPos*/  {-0.305f, -0.415f, 0.360f},
+            /*sprLRot*/  { 0.500f,  0.220f,-0.200f},
+            /*sprRPole*/ { 0.90f,  -0.60f, -0.44f},
+            /*sprLPole*/ {-0.86f,  -0.64f, -0.44f},
+            /*sprTPit*/   0.15f,
+            /*sprTYaw*/  -0.08f
         },
         // 1: XBOW_TOOTHPICK (Tooth-Pick.mesh) — snappy compact rapid-fire light crossbow
         //    Studio ADS: ButtMinF=+4.15u, PeakU=-1.04u, RailR=+0.01u, IK=(0.00, 0.01)
@@ -206,7 +244,25 @@ inline const CrossbowModelProfile& GetCrossbowProfile(CrossbowModelId id) {
             /*strRest*/  {-1.02f,  4.42f,  0.01f},
             /*strLatch*/ {-1.02f,  1.07f,  0.01f},
             /*boltSeat*/ {-1.25f,  2.80f,  0.01f},
-            /*foreGrip*/ {-0.15f,  2.35f,  0.01f}
+            /*foreGrip*/ {-0.15f,  2.35f,  0.01f},
+            /*muzTip*/   {-0.96f,  6.24f,  0.01f},
+            /*mass*/      0.72f,
+            /*walkFreq*/  7.60f,
+            /*sprFreq*/  12.40f,
+            /*walkBob*/   0.015f,
+            /*walkSway*/  0.018f,
+            /*walkRot*/   0.030f,
+            /*adsDamp*/   0.24f,
+            /*sprLFore*/  0.00f, // Crisp agile 1H scout sprint w/ free pumping left arm!
+            /*sprPush*/   0.90f,
+            /*sprRPos*/  { 0.245f, -0.335f, 0.350f},
+            /*sprRRot*/  {-1.640f, -0.220f,-0.160f},
+            /*sprLPos*/  {-0.305f, -0.415f, 0.370f},
+            /*sprLRot*/  { 0.540f,  0.220f,-0.200f},
+            /*sprRPole*/ { 0.90f,  -0.62f, -0.44f},
+            /*sprLPole*/ {-0.86f,  -0.62f, -0.44f},
+            /*sprTPit*/   0.15f,
+            /*sprTYaw*/  -0.06f
         },
         // 2: XBOW_RANGER (Handheld Crossbow.mesh) — balanced tactical medium crossbow
         //    Note: Handheld Crossbow.mesh is modeled offset -0.22u in local Z; adsRPos.x=+0.0245 centers it dead-on!
@@ -236,7 +292,25 @@ inline const CrossbowModelProfile& GetCrossbowProfile(CrossbowModelId id) {
             /*strRest*/  {-0.82f,  3.96f, -0.22f},
             /*strLatch*/ {-0.82f,  1.75f, -0.22f},
             /*boltSeat*/ {-1.16f,  2.85f, -0.22f},
-            /*foreGrip*/ { 0.05f,  2.10f, -0.22f}
+            /*foreGrip*/ { 0.05f,  2.10f, -0.22f},
+            /*muzTip*/   {-0.88f,  6.54f, -0.22f},
+            /*mass*/      0.86f,
+            /*walkFreq*/  7.10f,
+            /*sprFreq*/  11.70f,
+            /*walkBob*/   0.016f,
+            /*walkSway*/  0.019f,
+            /*walkRot*/   0.028f,
+            /*adsDamp*/   0.22f,
+            /*sprLFore*/  0.00f, // Tactical 1H flank sprint w/ free pumping left arm!
+            /*sprPush*/   0.88f,
+            /*sprRPos*/  { 0.270f, -0.330f, 0.345f},
+            /*sprRRot*/  {-1.460f, -0.380f,-0.220f},
+            /*sprLPos*/  {-0.275f, -0.375f, 0.365f},
+            /*sprLRot*/  { 0.520f,  0.240f,-0.220f},
+            /*sprRPole*/ { 0.92f,  -0.58f, -0.44f},
+            /*sprLPole*/ {-0.88f,  -0.62f, -0.44f},
+            /*sprTPit*/   0.14f,
+            /*sprTYaw*/  -0.10f
         },
         // 3: XBOW_OLDWORLD_MK1 (Crossbow01.mesh) — classic heavy rifle-like crossbow
         //    Note: Rear iron-sight/catch peaks at local X=-1.90; adsRPos.y=-0.288 frames it cleanly below crosshair!
@@ -266,7 +340,25 @@ inline const CrossbowModelProfile& GetCrossbowProfile(CrossbowModelId id) {
             /*strRest*/  {-0.88f,  4.55f, -0.05f},
             /*strLatch*/ {-1.08f,  1.53f, -0.05f},
             /*boltSeat*/ {-1.20f,  3.10f, -0.05f},
-            /*foreGrip*/ { 0.15f,  2.50f, -0.05f}
+            /*foreGrip*/ { 0.15f,  2.50f, -0.05f},
+            /*muzTip*/   {-1.05f,  7.14f, -0.05f},
+            /*mass*/      1.08f,
+            /*walkFreq*/  6.40f,
+            /*sprFreq*/  10.60f,
+            /*walkBob*/   0.019f,
+            /*walkSway*/  0.022f,
+            /*walkRot*/   0.032f,
+            /*adsDamp*/   0.20f,
+            /*sprLFore*/  1.00f, // 2H low-port infantry rifle sprint across lower chest!
+            /*sprPush*/   0.85f,
+            /*sprRPos*/  { 0.205f, -0.355f, 0.355f},
+            /*sprRRot*/  {-1.420f,  0.460f,-0.200f},
+            /*sprLPos*/  {-0.060f, -0.340f, 0.440f},
+            /*sprLRot*/  { 0.200f,  0.460f,-0.260f},
+            /*sprRPole*/ { 0.86f,  -0.66f, -0.38f},
+            /*sprLPole*/ {-0.76f,  -0.74f, -0.24f},
+            /*sprTPit*/   0.14f,
+            /*sprTYaw*/   0.12f
         },
         // 4: XBOW_OLDWORLD_MK2 (crossbow02.mesh) — refined compound-pulley marksman crossbow
         //    Studio ADS: ButtMinF=+4.29u, PeakU=-0.68u, RailR=+0.00u, IK=(0.00, 0.01)
@@ -295,7 +387,25 @@ inline const CrossbowModelProfile& GetCrossbowProfile(CrossbowModelId id) {
             /*strRest*/  {-0.75f,  3.98f, -0.05f},
             /*strLatch*/ {-1.08f,  1.53f, -0.05f},
             /*boltSeat*/ {-1.20f,  3.10f, -0.05f},
-            /*foreGrip*/ { 0.15f,  2.60f, -0.05f}
+            /*foreGrip*/ { 0.15f,  2.60f, -0.05f},
+            /*muzTip*/   {-1.05f,  7.66f, -0.05f},
+            /*mass*/      1.02f,
+            /*walkFreq*/  6.60f,
+            /*sprFreq*/  10.90f,
+            /*walkBob*/   0.014f,
+            /*walkSway*/  0.015f,
+            /*walkRot*/   0.022f,
+            /*adsDamp*/   0.16f,
+            /*sprLFore*/  1.00f, // 2H disciplined low-ready marksman hustle!
+            /*sprPush*/   0.80f,
+            /*sprRPos*/  { 0.185f, -0.345f, 0.365f},
+            /*sprRRot*/  {-1.710f,  0.140f, 0.080f},
+            /*sprLPos*/  {-0.010f, -0.375f, 0.460f},
+            /*sprLRot*/  { 0.160f,  0.380f,-0.180f},
+            /*sprRPole*/ { 0.76f,  -0.76f, -0.32f},
+            /*sprLPole*/ {-0.70f,  -0.80f, -0.22f},
+            /*sprTPit*/   0.13f,
+            /*sprTYaw*/   0.04f
         },
         // 5: XBOW_SPRING_BAT (Spring-Bat.mesh) — chunky high-torque torsion-spring heavy launcher
         //    Studio ADS: ButtMinF=+4.17u, PeakU=-1.02u, RailR=-0.00u, IK=(0.00, 0.01)
@@ -324,7 +434,25 @@ inline const CrossbowModelProfile& GetCrossbowProfile(CrossbowModelId id) {
             /*strRest*/  {-0.92f,  2.06f,  0.00f},
             /*strLatch*/ {-0.92f, -0.45f,  0.00f},
             /*boltSeat*/ {-1.34f,  1.25f,  0.00f},
-            /*foreGrip*/ { 0.48f,  1.95f,  0.00f}
+            /*foreGrip*/ { 0.48f,  1.95f,  0.00f},
+            /*muzTip*/   {-0.95f,  6.46f,  0.00f},
+            /*mass*/      1.32f,
+            /*walkFreq*/  5.80f,
+            /*sprFreq*/   9.80f,
+            /*walkBob*/   0.024f,
+            /*walkSway*/  0.026f,
+            /*walkRot*/   0.040f,
+            /*adsDamp*/   0.24f,
+            /*sprLFore*/  1.00f, // Heavy 2H hip-slung demolition charge!
+            /*sprPush*/   0.78f,
+            /*sprRPos*/  { 0.260f, -0.375f, 0.345f},
+            /*sprRRot*/  {-1.640f, -0.100f,-0.320f},
+            /*sprLPos*/  { 0.080f, -0.390f, 0.435f},
+            /*sprLRot*/  { 0.180f,  0.420f,-0.220f},
+            /*sprRPole*/ { 0.92f,  -0.58f, -0.40f},
+            /*sprLPole*/ {-0.70f,  -0.78f, -0.28f},
+            /*sprTPit*/   0.16f,
+            /*sprTYaw*/  -0.12f
         },
         // 6: XBOW_EAGLES_CROSS (Eagle's_Cross.mesh) — long-barreled marksman sniper crossbow
         //    Note: Rear sight bridge peaks at X=-2.39, buttstock back at Y=-4.29, barrel tip at Y=+10.95!
@@ -355,7 +483,25 @@ inline const CrossbowModelProfile& GetCrossbowProfile(CrossbowModelId id) {
             /*strRest*/  {-1.62f,  5.14f,  0.00f},
             /*strLatch*/ {-1.62f,  0.98f,  0.00f},
             /*boltSeat*/ {-2.15f,  3.45f,  0.00f},
-            /*foreGrip*/ {-0.62f,  3.20f,  0.00f}
+            /*foreGrip*/ {-0.62f,  3.20f,  0.00f},
+            /*muzTip*/   {-1.60f, 10.95f,  0.00f},
+            /*mass*/      1.52f,
+            /*walkFreq*/  5.30f,
+            /*sprFreq*/   9.20f,
+            /*walkBob*/   0.022f,
+            /*walkSway*/  0.024f,
+            /*walkRot*/   0.034f,
+            /*adsDamp*/   0.15f,
+            /*sprLFore*/  1.00f, // Heavy 2H barrel-down anti-materiel sniper carry!
+            /*sprPush*/   0.45f,
+            /*sprRPos*/  { 0.240f, -0.390f, 0.415f},
+            /*sprRRot*/  {-1.730f,  0.220f,-0.140f},
+            /*sprLPos*/  {-0.010f, -0.435f, 0.510f},
+            /*sprLRot*/  { 0.140f,  0.440f,-0.220f},
+            /*sprRPole*/ { 0.88f,  -0.64f, -0.38f},
+            /*sprLPole*/ {-0.72f,  -0.76f, -0.22f},
+            /*sprTPit*/   0.16f,
+            /*sprTYaw*/   0.08f
         }
     };
 

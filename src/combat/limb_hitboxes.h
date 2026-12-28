@@ -21,6 +21,7 @@ struct CharacterHitboxSet {
     void* character = nullptr;
     std::string charName;
     Vec3 rootPos{};
+    float charScale = 1.0f;
     bool isFriendly = false;
     bool isDown = false;
     bool isDead = false;

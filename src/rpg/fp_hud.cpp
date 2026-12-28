@@ -1,4 +1,5 @@
 #include "rpg/fp_hud.h"
+#include "rpg/weapon_mods.h"
 #include "camera/fp_camera.h"
 #include "core/config.h"
 #include "input/input_manager.h"
@@ -880,6 +881,15 @@ void FPHud::DrawDirectionalCrosshair(
     if (cfg.drawCrosshair) {
         if (combatSnap.crossbowEquipped) {
             const float ads = std::clamp(combatSnap.crossbowAdsBlend, 0.0f, 1.0f);
+            const WeaponModStats xbowMods = GetWeaponMods().GetActiveWeaponStats();
+            const float camFovRad = std::clamp(combatSnap.camFovDeg, 10.0f, 125.0f) * DEG2RAD;
+            const float tanHalfFov = std::max(0.05f, std::tan(camFovRad * 0.5f));
+            const float focalPx = (sh * 0.5f) / tanHalfFov;
+            const float swayX = std::clamp(std::tan(combatSnap.aimSwayYawRad) * focalPx, -sw * 0.15f, sw * 0.15f);
+            const float swayY = std::clamp(-std::tan(combatSnap.aimSwayPitchRad) * focalPx, -sh * 0.15f, sh * 0.15f);
+            const float rx = cx + swayX;
+            const float ry = cy + swayY;
+
             // Subtle cinematic ADS peripheral focus vignette when zoomed in on Iron Sights
             if (ads > 0.05f) {
                 int va = static_cast<int>(ads * 78.0f);
@@ -893,30 +903,35 @@ void FPHud::DrawDirectionalCrosshair(
                 dl->AddRectFilledMultiColor(ImVec2(0, sh - edgeH), ImVec2(sw, sh), vZero, vZero, vEdge, vEdge);
             }
 
-            // Hip-fire 4-tick reticle fades smoothly away as real 3D iron sights / optics snap into view
+            // Dynamic bloom 4-tick reticle projected directly from angular bloom & live camera FOV
             float tickAlpha = std::clamp(1.0f - ads * 1.15f, 0.0f, 1.0f);
             int ta = static_cast<int>(tickAlpha * 225.0f);
             ImU32 tickCol = combatSnap.aimedLimb.valid ? IM_COL32(255, 72, 72, ta)
                           : combatSnap.crossbowLoaded  ? IM_COL32(245, 240, 225, ta)
                                                        : IM_COL32(255, 195, 85, ta);
             if (ta > 10) {
-                float gap = combatSnap.crossbowLoaded ? (7.0f - 3.0f * ads) : 12.0f;
+                float gap = (combatSnap.crossbowBloomRad > 1e-4f)
+                    ? std::clamp((std::tan(combatSnap.crossbowBloomRad) / tanHalfFov) * (sh * 0.5f), 3.0f, 85.0f)
+                    : (combatSnap.crossbowLoaded ? (7.0f - 3.0f * ads) : 12.0f);
                 float len = 9.0f;
                 auto drawXbowTick = [&](float x0, float y0, float x1, float y1) {
                     dl->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(0, 0, 0, ta / 2), 3.2f);
                     dl->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), tickCol, 1.8f);
                 };
-                drawXbowTick(cx - gap - len, cy, cx - gap, cy);
-                drawXbowTick(cx + gap, cy, cx + gap + len, cy);
-                drawXbowTick(cx, cy - gap - len, cx, cy - gap);
-                drawXbowTick(cx, cy + gap, cx, cy + gap + len);
+                drawXbowTick(rx - gap - len, ry, rx - gap, ry);
+                drawXbowTick(rx + gap, ry, rx + gap + len, ry);
+                drawXbowTick(rx, ry - gap - len, rx, ry - gap);
+                drawXbowTick(rx, ry + gap, rx, ry + gap + len);
             }
 
-            // Clean center pinpoint sight dot (suppresses melee directional chevron!)
-            ImU32 dotCol = combatSnap.aimedLimb.valid ? IM_COL32(255, 70, 70, 245)
-                         : (ads > 0.4f)               ? IM_COL32(120, 245, 255, 215)
-                                                      : IM_COL32(250, 245, 230, 210);
-            dl->AddCircleFilled(ImVec2(cx, cy), (ads > 0.5f) ? 1.6f : 1.9f, dotCol);
+            // Clean center pinpoint sight dot (suppressed when an optical scope/reflex sight is active in ADS!)
+            bool suppressPinpointDot = (xbowMods.optic != OPTIC_IRON && ads > 0.35f);
+            if (!suppressPinpointDot) {
+                ImU32 dotCol = combatSnap.aimedLimb.valid ? IM_COL32(255, 70, 70, 245)
+                             : (ads > 0.4f)               ? IM_COL32(120, 245, 255, 215)
+                                                          : IM_COL32(250, 245, 230, 210);
+                dl->AddCircleFilled(ImVec2(rx, ry), (ads > 0.5f) ? 1.6f : 1.9f, dotCol);
+            }
 
             // Circular reload progress ring when cranking bowstring
             if (combatSnap.crossbowReloading) {
@@ -1040,6 +1055,44 @@ void FPHud::DrawDirectionalCrosshair(
                 dl->PathStroke(arcCol, maxCharge ? 3.2f : 2.5f, 0);
             }
         }
+
+        // Crisp 4-tick X Hit Marker at screen center (gold/white body hit, crimson double-X headshot + -XX [LIMB])
+        if (combatSnap.hitMarkerTimer > 0.0f) {
+            const bool isHs = combatSnap.hitMarkerHeadshot;
+            const float maxDur = isHs ? 0.34f : 0.24f;
+            const float frac = std::clamp(combatSnap.hitMarkerTimer / maxDur, 0.0f, 1.0f);
+            const int alpha = static_cast<int>(std::clamp(frac * 2.4f, 0.0f, 1.0f) * 255.0f);
+            const float pop = (1.0f - frac) * 4.0f;
+            const float d = 0.70710678f;
+
+            auto drawDiagX = [&](float rIn, float rOut, ImU32 col, float thick) {
+                const float sgn[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+                for (int k = 0; k < 4; ++k) {
+                    ImVec2 p0(cx + sgn[k][0] * d * rIn,  cy + sgn[k][1] * d * rIn);
+                    ImVec2 p1(cx + sgn[k][0] * d * rOut, cy + sgn[k][1] * d * rOut);
+                    dl->AddLine(p0, p1, IM_COL32(0, 0, 0, (alpha * 2) / 3), thick + 1.8f);
+                    dl->AddLine(p0, p1, col, thick);
+                }
+            };
+
+            if (isHs) {
+                drawDiagX(6.0f + pop, 15.5f + pop, IM_COL32(255, 52, 48, alpha), 2.5f);
+                drawDiagX(11.5f + pop * 1.35f, 20.5f + pop * 1.35f, IM_COL32(255, 132, 72, alpha), 1.6f);
+            } else {
+                drawDiagX(5.5f + pop, 13.5f + pop, IM_COL32(255, 240, 184, alpha), 2.1f);
+            }
+
+            char hmBuf[64];
+            const char* lName = !combatSnap.hitMarkerLimb.empty() ? combatSnap.hitMarkerLimb.c_str() : "BODY";
+            if (combatSnap.hitMarkerDamage >= 0.5f) {
+                std::snprintf(hmBuf, sizeof(hmBuf), "-%.0f [%s]", combatSnap.hitMarkerDamage, lName);
+            } else {
+                std::snprintf(hmBuf, sizeof(hmBuf), "[%s]", lName);
+            }
+            ImU32 txtCol = isHs ? IM_COL32(255, 86, 74, alpha) : IM_COL32(255, 236, 172, alpha);
+            float rise = (1.0f - frac) * 10.0f;
+            DrawShadowText(dl, font, isHs ? 13.0f : 12.0f, ImVec2(cx + 18.0f, cy - 16.0f - rise), txtCol, hmBuf);
+        }
     }
 
     // Track vertical offset below crosshair so Crossbow / Guard / Heavy Pill, Interact Prompt, and Target Limb Bar never collide!
@@ -1072,11 +1125,13 @@ void FPHud::DrawDirectionalCrosshair(
             DrawShadowText(dl, font, 12.0f, ImVec2(pMin.x + 8.0f, pMin.y + 3.0f), IM_COL32(255, 95, 95, 250), noBolt);
             cursorY += ph + 6.0f;
         } else if (combatSnap.crossbowAdsBlend > 0.55f) {
-            char aimBuf[48];
+            const WeaponModStats xbowMods = GetWeaponMods().GetActiveWeaponStats();
+            const char* opticLbl = (xbowMods.opticName && *xbowMods.opticName) ? xbowMods.opticName : "Iron Sights";
+            char aimBuf[72];
             if (combatSnap.aimedLimb.valid) {
-                std::snprintf(aimBuf, sizeof(aimBuf), "IRON SIGHTS  %.0fm", combatSnap.aimedLimb.distance * 0.1f);
+                std::snprintf(aimBuf, sizeof(aimBuf), "%s  %.0fm", opticLbl, combatSnap.aimedLimb.distance * 0.1f);
             } else {
-                std::snprintf(aimBuf, sizeof(aimBuf), "IRON SIGHTS");
+                std::snprintf(aimBuf, sizeof(aimBuf), "%s", opticLbl);
             }
             ImVec2 tsz = MeasureText(font, 12.0f, aimBuf);
             float pw = tsz.x + 16.0f;

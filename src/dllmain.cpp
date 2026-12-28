@@ -651,6 +651,8 @@ void HookedXpFirstAid(void* charStats, void* patient, float time, int medicStat)
     g_origXpFirstAid(charStats, patient, time, medicStat);
 }
 
+thread_local float g_tlLastAppliedCustomDamage = 0.0f;
+
 void HookedMedApplyDmg(void* medSys, void* part, const KenshiDamages* dmg, bool loadingSavestate, bool canSever, const Vec3* force) {
     ScopedHookFlight flight;
     if (GetKenshi().IsWorldTransitioning()) {
@@ -667,7 +669,8 @@ void HookedMedApplyDmg(void* medSys, void* part, const KenshiDamages* dmg, bool 
         // Only force canSever when cut damage is actually present (never sever on pure blunt/fists!).
         void* forcedPart = ctx.forcedPart;
         Vec3 forcedForce = ctx.forcedForce;
-        float dmgMult    = ctx.damageMult;
+        float cutMult    = ctx.damageMult;
+        float bluntMult  = GetManualCombat().ConsumePendingBluntDamageMult();
         float bleedMult  = ctx.bleedMult;
         float apBonus    = ctx.apBonus;
         ctx.active = false;
@@ -679,14 +682,24 @@ void HookedMedApplyDmg(void* medSys, void* part, const KenshiDamages* dmg, bool 
         ctx.apBonus    = 0.0f;
         KenshiDamages modDmg{};
         const KenshiDamages* useDmg = dmg;
-        if (IsValidPtr(dmg) && (std::fabs(dmgMult - 1.0f) > 0.005f || std::fabs(bleedMult - 1.0f) > 0.005f || std::fabs(apBonus) > 0.005f)) {
+        if (IsValidPtr(dmg) &&
+            (std::fabs(cutMult - 1.0f) > 0.005f ||
+             std::fabs(bluntMult - 1.0f) > 0.005f ||
+             std::fabs(bleedMult - 1.0f) > 0.005f ||
+             std::fabs(apBonus) > 0.005f)) {
             modDmg = *dmg;
-            modDmg.cut    *= dmgMult;
-            modDmg.blunt  *= dmgMult;
-            modDmg.pierce *= dmgMult;
+            modDmg.cut    *= cutMult;
+            modDmg.pierce *= cutMult;
+            modDmg.blunt  *= bluntMult;
             modDmg.bleedMult *= bleedMult;
-            modDmg.armourPenetration = std::clamp(modDmg.armourPenetration + apBonus, 0.0f, 0.85f);
+            modDmg.armourPenetration = std::clamp(modDmg.armourPenetration + apBonus, 0.0f, 0.90f);
             useDmg = &modDmg;
+        }
+        if (IsValidPtr(useDmg)) {
+            float rawTotal = std::max(0.0f, useDmg->cut) + std::max(0.0f, useDmg->blunt) + std::max(0.0f, useDmg->pierce);
+            if (std::isfinite(rawTotal)) {
+                g_tlLastAppliedCustomDamage = rawTotal;
+            }
         }
         bool allowSever = canSever || (IsValidPtr(useDmg) && useDmg->cut > 0.01f);
         g_origMedApplyDmg(medSys, forcedPart, useDmg, loadingSavestate, allowSever, &forcedForce);
@@ -825,12 +838,14 @@ bool HookedHitByHarpoon(void* victim, void* shooter, void* harpoon, bool friendl
     if (GetKenshi().IsWorldTransitioning()) {
         return g_origHitByHarpoon(victim, shooter, harpoon, friendlyFire);
     }
+    g_tlLastAppliedCustomDamage = 0.0f;
     bool armedLimb = GetManualCombat().BeginPhysicsHarpoonHit(victim, shooter, harpoon);
     if (armedLimb) {
         GetKenshi().GetCustomHitContext().armedTid = static_cast<uint32_t>(GetCurrentThreadId());
     }
     bool res = g_origHitByHarpoon(victim, shooter, harpoon, friendlyFire);
     if (armedLimb) {
+        GetManualCombat().EndPhysicsHarpoonHit(victim, shooter, res, g_tlLastAppliedCustomDamage);
         GetKenshi().ResetCustomHitContext();
     }
     return res;

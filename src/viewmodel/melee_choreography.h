@@ -211,7 +211,8 @@ void EvalDrawnSprintPose(
     float moveBlend,
     float sprintBlend,
     float strafeInput,
-    MeleeChoreoEval& inOutPose);
+    MeleeChoreoEval& inOutPose,
+    float locoSpeed = 0.82f);
 
 // Blends archetype-specific manual block / guard stance (with crisp parry-window tension) onto inOutPose.
 void EvalWeaponGuardPose(

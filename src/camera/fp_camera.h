@@ -1,7 +1,9 @@
 #pragma once
 #include "core/math.h"
 #include "engine/offsets.h"
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 
 namespace bfp {
 
@@ -42,12 +44,107 @@ public:
     // FPS Crossbow Iron-Sights & Optical Scope ADS zoom + recoil FOV kick
     void  SetCrossbowAdsTarget(bool aiming) { crossbowAdsTarget_ = aiming; }
     void  SetCrossbowAdsParams(float fovScale, float adsSpeedMult = 1.0f) {
-        crossbowAdsFovScale_  = std::clamp(fovScale, 0.12f, 0.95f);
+        crossbowAdsFovScale_  = std::clamp(fovScale, 0.08f, 0.98f);
         crossbowAdsSpeedMult_ = std::clamp(adsSpeedMult, 0.50f, 2.25f);
     }
     float GetCrossbowAdsBlend() const { return crossbowAdsBlend_; }
     void  TriggerCrossbowFovKick(float kickDeg = 3.2f) { crossbowFovKick_ = kickDeg; }
     float GetCurrentFovDeg() const { return currentFovDeg_; }
+
+    // Crossbow physical recoil climb (smooth damped climb + gentle recovery) & breathing/walking aim sway
+    void ApplyRecoilKick(float pitchUpRad, float yawRad) {
+        if (!std::isfinite(pitchUpRad)) pitchUpRad = 0.0f;
+        if (!std::isfinite(yawRad)) yawRad = 0.0f;
+        pitchUpRad = std::clamp(pitchUpRad, -0.35f, 0.35f);
+        yawRad     = std::clamp(yawRad, -0.25f, 0.25f);
+
+        // Kenshi Ogre camera convention: negative X-pitch tilts UP, positive tilts DOWN.
+        const float minP = IsThirdPersonAction() ? -1.18f : -1.42f;
+        const float maxP = IsThirdPersonAction() ?  1.28f :  1.42f;
+        const float immPitch = -pitchUpRad * 0.35f;
+        const float immYaw   = yawRad * 0.35f;
+
+        pitch_       = std::clamp(pitch_ + immPitch, minP, maxP);
+        smoothPitch_ = std::clamp(smoothPitch_ + immPitch, minP, maxP);
+        yaw_         = std::remainder(yaw_ + immYaw, 2.0f * PI);
+        smoothYaw_   = std::remainder(smoothYaw_ + immYaw, 2.0f * PI);
+        smoothYawAtomic_.store(smoothYaw_, std::memory_order_relaxed);
+
+        recoilPendingPitch_ = std::clamp(recoilPendingPitch_ - pitchUpRad * 0.65f, -0.45f, 0.45f);
+        recoilPendingYaw_   = std::clamp(recoilPendingYaw_ + yawRad * 0.65f, -0.35f, 0.35f);
+        recoilRecoverPitch_ = std::clamp(recoilRecoverPitch_ - pitchUpRad * 0.55f, -0.30f, 0.30f);
+        recoilRecoverYaw_   = std::clamp(recoilRecoverYaw_ + yawRad * 0.50f, -0.25f, 0.25f);
+    }
+
+    void UpdateAimSway(float dt, float swayMult, float skillFactor, float moveFactor, float adsBlend, bool holdingCrossbow) {
+        if (!holdingCrossbow) {
+            holdingCrossbowForSway_ = false;
+            aimSwayPitch_ = 0.0f;
+            aimSwayYaw_   = 0.0f;
+            return;
+        }
+        holdingCrossbowForSway_ = true;
+        const float dtSafe = (std::isfinite(dt) && dt > 0.0f) ? std::min(dt, 0.1f) : 0.0f;
+        const float sMult  = std::isfinite(swayMult)    ? std::clamp(swayMult, 0.05f, 3.0f) : 1.0f;
+        const float skill  = std::isfinite(skillFactor) ? std::clamp(skillFactor, 0.0f, 1.0f) : 0.0f;
+        const float move   = std::isfinite(moveFactor)  ? std::clamp(moveFactor, 0.0f, 2.0f) : 0.0f;
+        const float ads    = std::isfinite(adsBlend)    ? std::clamp(adsBlend, 0.0f, 1.0f) : 0.0f;
+
+        aimSwayTime_ += dtSafe;
+        if (aimSwayTime_ > 6000.0f) aimSwayTime_ = std::fmod(aimSwayTime_, 6000.0f);
+
+        // Higher crossbow skill steadily quiets hand tremor (1.0x at skill 0 -> 0.25x at skill 100)
+        const float skillScale = 1.0f - 0.75f * skill;
+
+        // Low-frequency breathing Lissajous figure-8
+        constexpr float kBreathFreq = 1.15f;
+        const float breathYaw   = std::sin(aimSwayTime_ * kBreathFreq) * 0.70f
+                                + std::sin(aimSwayTime_ * kBreathFreq * 0.57f + 1.1f) * 0.30f;
+        const float breathPitch = std::sin(aimSwayTime_ * kBreathFreq * 2.0f + 0.35f) * 0.65f
+                                + std::cos(aimSwayTime_ * kBreathFreq * 0.83f) * 0.35f;
+
+        const float adsSteady = 1.0f - 0.22f * ads;
+        const float breathAmpYaw   = 0.0042f * sMult * skillScale * adsSteady;
+        const float breathAmpPitch = 0.0036f * sMult * skillScale * adsSteady;
+
+        // Walking / strafing stride figure-8 sway
+        constexpr float kWalkFreq = 4.6f;
+        const float walkYaw   = std::sin(aimSwayTime_ * kWalkFreq) * 0.85f;
+        const float walkPitch = std::sin(aimSwayTime_ * kWalkFreq * 2.0f) * 0.65f;
+        const float walkAmp   = 0.0085f * move * sMult * (0.45f + 0.55f * skillScale) * (0.55f + 0.45f * ads);
+
+        const float targetYaw   = breathYaw * breathAmpYaw + walkYaw * walkAmp;
+        const float targetPitch = breathPitch * breathAmpPitch + walkPitch * walkAmp;
+        const float swayAlpha   = (dtSafe > 1e-5f) ? std::clamp(1.0f - std::exp(-dtSafe * 14.0f), 0.10f, 1.0f) : 1.0f;
+
+        aimSwayYaw_   = std::clamp(aimSwayYaw_   + (targetYaw   - aimSwayYaw_)   * swayAlpha, -0.06f, 0.06f);
+        aimSwayPitch_ = std::clamp(aimSwayPitch_ + (targetPitch - aimSwayPitch_) * swayAlpha, -0.06f, 0.06f);
+    }
+
+    Vec3 GetAimRayForward() const {
+        Vec3 f = camFwd_.Normalized();
+        if (f.LengthSq() < 1e-5f) f = {0.0f, 0.0f, 1.0f};
+        if (!holdingCrossbowForSway_ ||
+            (std::fabs(aimSwayPitch_) < 1e-6f && std::fabs(aimSwayYaw_) < 1e-6f)) {
+            return f;
+        }
+        Vec3 r = camRight_.Normalized();
+        Vec3 u = r.Cross(f).Normalized();
+        if (u.LengthSq() < 1e-4f) u = {0.0f, 1.0f, 0.0f};
+        Quat qYaw   = Quat::FromAxisAngle(u, -aimSwayYaw_);
+        Quat qPitch = Quat::FromAxisAngle(r,  aimSwayPitch_);
+        return (qYaw * qPitch).Rotate(f).Normalized();
+    }
+
+    void GetAimSwayAngles(float& outPitchRad, float& outYawRad) const {
+        if (holdingCrossbowForSway_) {
+            outPitchRad = aimSwayPitch_;
+            outYawRad   = aimSwayYaw_;
+        } else {
+            outPitchRad = 0.0f;
+            outYawRad   = 0.0f;
+        }
+    }
 
     // Current look orientation & live screen-accurate camera vectors
     float GetYaw() const { return smoothYawAtomic_.load(std::memory_order_relaxed); }
@@ -114,13 +211,23 @@ private:
     float downedAnchorYaw_ = 0.0f;
     float downedAnchorPitch_ = 0.0f;
 
-    // Crossbow Iron-Sights & Scope ADS zoom & recoil FOV kick
+    // Crossbow Iron-Sights & Scope ADS zoom, recoil climb/recovery, & breathing/walking aim sway
     bool  crossbowAdsTarget_ = false;
     float crossbowAdsBlend_ = 0.0f;
     float crossbowAdsFovScale_ = 0.56f;
     float crossbowAdsSpeedMult_ = 1.0f;
     float crossbowFovKick_ = 0.0f;
     float currentFovDeg_ = 85.0f;
+
+    float recoilPendingPitch_ = 0.0f;
+    float recoilPendingYaw_ = 0.0f;
+    float recoilRecoverPitch_ = 0.0f;
+    float recoilRecoverYaw_ = 0.0f;
+
+    bool  holdingCrossbowForSway_ = false;
+    float aimSwayTime_ = 0.0f;
+    float aimSwayPitch_ = 0.0f;
+    float aimSwayYaw_ = 0.0f;
 
     // Live camera basis vectors read directly from Ogre::Camera (100% immune to axis/sign inversion!)
     Vec3  camFwd_{0.0f, 0.0f, 1.0f};

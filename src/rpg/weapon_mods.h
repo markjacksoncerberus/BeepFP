@@ -72,9 +72,12 @@ struct WeaponModDef {
     float reloadSpeedMult = 1.0f;
     float adsFovMult      = 1.0f;
     float adsSpeedMult    = 1.0f;
-    float swayMult        = 1.0f;
-    float spreadMult      = 1.0f;
-    float recoilMult      = 1.0f;
+    float swayMult            = 1.0f;
+    float spreadMult          = 1.0f;
+    float recoilMult          = 1.0f;
+    float projectileSpeedMult = 1.0f;
+    float rangeMult           = 1.0f;
+    float targetOpticZoom     = 1.0f;
 
     // Additive stat bonuses (0.0 = neutral)
     float armourPenBonus  = 0.0f;
@@ -115,16 +118,19 @@ struct WeaponModStats {
     float weaponReachMult = 1.0f;
     float parryWindowMult = 1.0f;
 
-    float reloadSpeedMult = 1.0f;
-    float adsFovMult      = 1.0f;
-    float adsSpeedMult    = 1.0f;
-    float swayMult        = 1.0f;
-    float spreadMult      = 1.0f;
-    float recoilMult      = 1.0f;
+    float reloadSpeedMult     = 1.0f;
+    float adsFovMult          = 1.0f;
+    float adsSpeedMult        = 1.0f;
+    float swayMult            = 1.0f;
+    float spreadMult          = 1.0f;
+    float recoilMult          = 1.0f;
+    float projectileSpeedMult = 1.0f;
+    float rangeMult           = 1.0f;
+    float targetOpticZoom     = 1.0f;
 
-    // Effective optical magnification derived from adsFovMult
+    // Effective optical magnification (uses true focal-length targetOpticZoom when > 1.01x!)
     float EffectiveZoom() const {
-        return (adsFovMult > 0.05f) ? (1.0f / adsFovMult) : 1.0f;
+        return (targetOpticZoom > 1.01f) ? targetOpticZoom : (1.0f / std::max(0.15f, adsFovMult));
     }
 
     bool IsStock() const;
@@ -147,6 +153,7 @@ public:
     static const char* GetOpticName(OpticType optic);
     static bool IsRangedSlot(WeaponModSlot slot);
     static std::string SanitizeWeaponKey(const std::string& rawKey, bool isCrossbowFallback = false);
+    static std::string NormalizeWeaponLookupKey(const std::string& rawKey);
 
     // ------------------------------------------------------------------------
     // Per-Weapon Loadouts & Stat Computation (thread-safe)
@@ -202,13 +209,37 @@ public:
         float sw,
         float sh,
         const CombatRenderSnapshot& snap,
-        const WeaponModStats& stats) const;
+        const WeaponModStats& stats,
+        float swayOffsetX = 0.0f,
+        float swayOffsetY = 0.0f,
+        float bloomRad = 0.0f,
+        float camFovDeg = 0.0f) const;
 
     void DrawScopeOverlay(
         ImDrawList* dl,
         float sw,
         float sh,
-        const CombatRenderSnapshot& snap) const;
+        const CombatRenderSnapshot& snap,
+        float swayOffsetX = 0.0f,
+        float swayOffsetY = 0.0f,
+        float bloomRad = 0.0f,
+        float camFovDeg = 0.0f) const;
+
+    void DrawScopeOverlay(
+        ImDrawList* dl,
+        float sw,
+        float sh,
+        float adsBlend,
+        const WeaponModStats& stats,
+        float rangeM,
+        bool limbLocked,
+        const char* aimedLimbName,
+        bool isLoaded,
+        float reloadFrac,
+        float swayOffsetX = 0.0f,
+        float swayOffsetY = 0.0f,
+        float bloomRad = 0.0f,
+        float camFovDeg = 60.0f) const;
 
     void DrawWorkbenchOverlay(
         const CombatRenderSnapshot& snap,
@@ -219,6 +250,7 @@ private:
     void RegisterBuiltInMods();
     const WeaponModDef* FindModByIdUnlocked(const std::string& id) const;
     const WeaponModDef* GetDefaultModForSlotUnlocked(WeaponModSlot slot) const;
+    std::string ResolveLoadoutKeyUnlocked(const std::string& sanitizedKey) const;
     WeaponModStats ComputeStatsUnlocked(const std::string& weaponKey, bool isCrossbow) const;
     void SaveIfAutoSaveUnlocked(const std::string& pathCopy,
                                 const std::unordered_map<std::string, WeaponModLoadout>& loadoutsCopy) const;

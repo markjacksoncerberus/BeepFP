@@ -66,6 +66,7 @@ enum SkillStatId : int {
     SKILL_POLEARMS,
     SKILL_MELEE_ATTACK,
     SKILL_MELEE_DEFENCE,
+    SKILL_PRECISION_SHOOTING,
     SKILL_STAT_COUNT
 };
 
@@ -172,6 +173,7 @@ public:
     bool  IsCharacterStumbling(void* ch) const;
     void  ClearCombatMovementLock(void* ch) const;
     WeaponInfo GetWeaponInfo(void* ch) const;
+    float GetRangedSkillMult(void* ch) const;
     float GetWeaponSkillLevel(void* ch, WeaponStyle style) const;
     bool  IsWeaponInHands(void* ch) const;
     bool  HasWeaponInSlot(void* ch, const char* slotName) const;
@@ -186,7 +188,11 @@ public:
     bool  TickCrossbowReload(void* ch, void* gunPtr, bool& outReloading, float& outReloadFrac, bool& outHasAmmo,
                              float reloadSpeedMult = 1.0f, float dt = 0.0f) const;
     bool  FireCrossbowAt(void* ch, void* gunPtr, void* targetChar, const Vec3& muzzleWorldPos, const Vec3& aimWorldPos,
-                         bool isAds, float spreadMult = 1.0f) const;
+                         bool isAds, float spreadMult = 1.0f,
+                         float overrideInaccDeg = -1.0f, float projSpeedMult = 1.0f, float rangeMult = 1.0f) const;
+    bool  FireCrossbowAt(void* ch, const Vec3& muzzleWorldPos, const Vec3& aimWorldPos,
+                         void* targetChar, bool isAds, float spreadMult = 1.0f,
+                         float overrideInaccDeg = -1.0f, float projSpeedMult = 1.0f, float rangeMult = 1.0f) const;
 
     // MedicalSystem & Limb Targeting
     std::vector<HealthPartInfo> GetHealthParts(void* ch) const;

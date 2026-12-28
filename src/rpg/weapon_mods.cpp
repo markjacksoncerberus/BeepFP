@@ -194,6 +194,39 @@ struct ScopeTargetTelemetry {
     bool hasWeakest = false;
 };
 
+struct ScopeRenderContext {
+    float ads = 0.0f;
+    bool reloading = false;
+    float reloadFrac = 0.0f;
+    float swayOffsetX = 0.0f;
+    float swayOffsetY = 0.0f;
+    float bloomRad = 0.0f;
+    float camFovDeg = 60.0f;
+    ScopeTargetTelemetry tel;
+};
+
+inline float ComputeBloomRadiusPx(float bloomRad, float camFovDeg, float sh, float maxPx) {
+    if (!std::isfinite(bloomRad) || bloomRad <= 0.0005f) return 0.0f;
+    const float safeFovDeg = (std::isfinite(camFovDeg) && camFovDeg >= 5.0f && camFovDeg <= 150.0f) ? camFovDeg : 60.0f;
+    const float halfFovRad = safeFovDeg * 0.5f * DEG2RAD;
+    const float denom = std::max(1e-4f, std::tan(halfFovRad));
+    const float px = (std::tan(std::clamp(bloomRad, 0.0f, 0.45f)) / denom) * (sh * 0.5f);
+    if (!std::isfinite(px) || px < 1.5f) return 0.0f;
+    return std::min(px, maxPx);
+}
+
+inline float ComputePixelsPerMrad(float camFovDeg, float sh) {
+    const float safeFovDeg = (std::isfinite(camFovDeg) && camFovDeg >= 5.0f && camFovDeg <= 150.0f) ? camFovDeg : 60.0f;
+    const float halfFovRad = safeFovDeg * 0.5f * DEG2RAD;
+    return ((sh * 0.5f) / std::max(1e-4f, std::tan(halfFovRad))) * 0.001f;
+}
+
+void DrawDynamicBloomRing(ImDrawList* dl, float rx, float ry, float bloomPx, float alpha, ImU32 col) {
+    if (!dl || bloomPx <= 1.5f || alpha <= 0.02f) return;
+    dl->AddCircle(ImVec2(rx, ry), bloomPx, ScaleAlpha(IM_COL32(8, 8, 10, 95), alpha), 48, 2.4f);
+    dl->AddCircle(ImVec2(rx, ry), bloomPx, ScaleAlpha(col, alpha * 0.72f), 48, 1.15f);
+}
+
 ScopeTargetTelemetry ExtractTargetTelemetry(const CombatRenderSnapshot& snap) {
     ScopeTargetTelemetry t;
     if (snap.aimedLimb.valid) {
@@ -248,26 +281,34 @@ ScopeTargetTelemetry ExtractTargetTelemetry(const CombatRenderSnapshot& snap) {
 // 1. OPTIC_REFLEX — Wasteland Reflex Sight
 // Open Kenshi bronze-steel reflex hood with subtle tinted glass & glowing dot+ring
 // ----------------------------------------------------------------------------
-void RenderReflexOptic(ImDrawList* dl, float cx, float cy, float sh, float ads, const CombatRenderSnapshot& snap) {
-    if (ads <= 0.25f) return;
-    const float alpha = SmoothStep(0.25f, 0.85f, ads);
+void RenderReflexOptic(ImDrawList* dl, float cx, float cy, float sh, const ScopeRenderContext& ctx) {
+    if (ctx.ads <= 0.25f) return;
+    const float alpha = SmoothStep(0.25f, 0.85f, ctx.ads);
     if (alpha <= 0.01f) return;
+
+    const float maxSway = sh * 0.14f;
+    const float swX = std::isfinite(ctx.swayOffsetX) ? std::clamp(ctx.swayOffsetX, -maxSway, maxSway) : 0.0f;
+    const float swY = std::isfinite(ctx.swayOffsetY) ? std::clamp(ctx.swayOffsetY, -maxSway, maxSway) : 0.0f;
 
     const float scale = 0.86f + 0.14f * alpha;
     const float hw = sh * 0.148f * scale;
     const float hh = sh * 0.106f * scale;
     const float ch = sh * 0.032f * scale; // upper corner chamfer
     const float dropY = (1.0f - alpha) * sh * 0.035f;
-    const float y0 = cy + dropY;
+    // Reflex hood shifts subtly for optical parallax; glowing emitter stays locked on true swayed aim point (rx, ry)!
+    const float hx = cx + swX * 0.35f;
+    const float y0 = cy + dropY + swY * 0.35f;
+    const float rx = cx + swX;
+    const float ry = cy + swY;
 
     // 6-point chamfered reflex glass window (clockwise in screen space)
     const ImVec2 glassPoly[6] = {
-        ImVec2(cx - hw + ch, y0 - hh),
-        ImVec2(cx + hw - ch, y0 - hh),
-        ImVec2(cx + hw,      y0 - hh + ch),
-        ImVec2(cx + hw,      y0 + hh),
-        ImVec2(cx - hw,      y0 + hh),
-        ImVec2(cx - hw,      y0 - hh + ch),
+        ImVec2(hx - hw + ch, y0 - hh),
+        ImVec2(hx + hw - ch, y0 - hh),
+        ImVec2(hx + hw,      y0 - hh + ch),
+        ImVec2(hx + hw,      y0 + hh),
+        ImVec2(hx - hw,      y0 + hh),
+        ImVec2(hx - hw,      y0 - hh + ch),
     };
 
     // Subtle cool-amber coated reflex glass fill
@@ -275,12 +316,12 @@ void RenderReflexOptic(ImDrawList* dl, float cx, float cy, float sh, float ads, 
 
     // Faint diagonal specular glass sheen
     dl->AddLine(
-        ImVec2(cx - hw + ch * 1.1f, y0 - hh + 4.0f),
-        ImVec2(cx - hw + 4.0f, y0 - hh + ch * 1.1f + 16.0f),
+        ImVec2(hx - hw + ch * 1.1f, y0 - hh + 4.0f),
+        ImVec2(hx - hw + 4.0f, y0 - hh + ch * 1.1f + 16.0f),
         ScaleAlpha(IM_COL32(255, 248, 232, 26), alpha), 2.5f);
     dl->AddLine(
-        ImVec2(cx + hw - ch * 1.4f, y0 - hh + 4.0f),
-        ImVec2(cx + hw - 4.0f, y0 - hh + ch * 1.4f),
+        ImVec2(hx + hw - ch * 1.4f, y0 - hh + 4.0f),
+        ImVec2(hx + hw - 4.0f, y0 - hh + ch * 1.4f),
         ScaleAlpha(IM_COL32(255, 240, 210, 22), alpha), 1.6f);
 
     // Rugged machined steel-bronze outer reflex hood (multi-layer bevel)
@@ -290,8 +331,8 @@ void RenderReflexOptic(ImDrawList* dl, float cx, float cy, float sh, float ads, 
 
     // Sturdy base mount block + notched picatinny-style rail lugs
     const float baseH = sh * 0.024f * scale;
-    const ImVec2 baseMin(cx - hw - 4.0f, y0 + hh - 1.0f);
-    const ImVec2 baseMax(cx + hw + 4.0f, y0 + hh + baseH);
+    const ImVec2 baseMin(hx - hw - 4.0f, y0 + hh - 1.0f);
+    const ImVec2 baseMax(hx + hw + 4.0f, y0 + hh + baseH);
     dl->AddRectFilledMultiColor(
         baseMin, baseMax,
         ScaleAlpha(IM_COL32(46, 38, 28, 240), alpha),
@@ -301,14 +342,20 @@ void RenderReflexOptic(ImDrawList* dl, float cx, float cy, float sh, float ads, 
     dl->AddRect(baseMin, baseMax, ScaleAlpha(kColBronzeBorder, alpha), 2.0f, 1.4f);
 
     // Side bronze mounting rivets
-    dl->AddCircleFilled(ImVec2(cx - hw + 8.0f, y0 + hh + baseH * 0.5f), 2.8f, ScaleAlpha(kColGoldAccent, alpha), 12);
-    dl->AddCircleFilled(ImVec2(cx + hw - 8.0f, y0 + hh + baseH * 0.5f), 2.8f, ScaleAlpha(kColGoldAccent, alpha), 12);
+    dl->AddCircleFilled(ImVec2(hx - hw + 8.0f, y0 + hh + baseH * 0.5f), 2.8f, ScaleAlpha(kColGoldAccent, alpha), 12);
+    dl->AddCircleFilled(ImVec2(hx + hw - 8.0f, y0 + hh + baseH * 0.5f), 2.8f, ScaleAlpha(kColGoldAccent, alpha), 12);
 
-    // Crisp glowing segmented outer reflex ring (centered on true aim point cx, cy)
+    // Crisp glowing segmented outer reflex ring (centered on true swayed aim point rx, ry)
     const float ringR = sh * 0.025f;
     const ImU32 retGlow = ScaleAlpha(IM_COL32(255, 92, 34, 95), alpha);
     const ImU32 retCore = ScaleAlpha(IM_COL32(255, 138, 52, 245), alpha);
     const ImU32 dotCore = ScaleAlpha(IM_COL32(255, 228, 168, 255), alpha);
+
+    // Dynamic skill+movement bloom circle projected accurately from camFovDeg
+    const float bloomPx = ComputeBloomRadiusPx(ctx.bloomRad, ctx.camFovDeg, sh, hw * 0.90f);
+    if (bloomPx > 2.0f) {
+        DrawDynamicBloomRing(dl, rx, ry, bloomPx, alpha, IM_COL32(255, 168, 86, 185));
+    }
 
     // 4 clean arc segments leaving small cardinal breathing gaps
     constexpr float kGap = 0.22f;
@@ -316,48 +363,53 @@ void RenderReflexOptic(ImDrawList* dl, float cx, float cy, float sh, float ads, 
         float a0 = static_cast<float>(q) * (kTwoPi * 0.25f) + kGap;
         float a1 = static_cast<float>(q + 1) * (kTwoPi * 0.25f) - kGap;
         dl->PathClear();
-        dl->PathArcTo(ImVec2(cx, cy), ringR, a0, a1, 14);
+        dl->PathArcTo(ImVec2(rx, ry), ringR, a0, a1, 14);
         dl->PathStroke(retGlow, 4.2f);
         dl->PathClear();
-        dl->PathArcTo(ImVec2(cx, cy), ringR, a0, a1, 14);
+        dl->PathArcTo(ImVec2(rx, ry), ringR, a0, a1, 14);
         dl->PathStroke(retCore, 1.7f);
     }
 
     // Cardinal micro ticks
     const float tIn = ringR + 3.0f;
     const float tOut = ringR + 9.0f;
-    dl->AddLine(ImVec2(cx - tOut, cy), ImVec2(cx - tIn, cy), retCore, 1.6f);
-    dl->AddLine(ImVec2(cx + tIn, cy), ImVec2(cx + tOut, cy), retCore, 1.6f);
-    dl->AddLine(ImVec2(cx, cy - tOut), ImVec2(cx, cy - tIn), retCore, 1.6f);
-    dl->AddLine(ImVec2(cx, cy + tIn), ImVec2(cx, cy + tOut), retCore, 1.6f);
+    dl->AddLine(ImVec2(rx - tOut, ry), ImVec2(rx - tIn, ry), retCore, 1.6f);
+    dl->AddLine(ImVec2(rx + tIn, ry), ImVec2(rx + tOut, ry), retCore, 1.6f);
+    dl->AddLine(ImVec2(rx, ry - tOut), ImVec2(rx, ry - tIn), retCore, 1.6f);
+    dl->AddLine(ImVec2(rx, ry + tIn), ImVec2(rx, ry + tOut), retCore, 1.6f);
 
     // Glowing center dot
-    dl->AddCircleFilled(ImVec2(cx, cy), 5.5f, ScaleAlpha(IM_COL32(255, 86, 32, 65), alpha), 16);
-    dl->AddCircleFilled(ImVec2(cx, cy), 3.0f, retCore, 14);
-    dl->AddCircleFilled(ImVec2(cx, cy), 1.5f, dotCore, 12);
+    dl->AddCircleFilled(ImVec2(rx, ry), 5.5f, ScaleAlpha(IM_COL32(255, 86, 32, 65), alpha), 16);
+    dl->AddCircleFilled(ImVec2(rx, ry), 3.0f, retCore, 14);
+    dl->AddCircleFilled(ImVec2(rx, ry), 1.5f, dotCore, 12);
 
     // Reload progress ring
-    if (snap.crossbowReloading) {
-        DrawReloadRing(dl, cx, cy, ringR + 13.0f, snap.crossbowReloadFrac, alpha, kColGoldAccent);
+    if (ctx.reloading) {
+        DrawReloadRing(dl, rx, ry, ringR + 13.0f, ctx.reloadFrac, alpha, kColGoldAccent);
     }
 
     // Subtle base-rail etching
     ImFont* font = ImGui::GetFont();
     const char* tag = "REFLEX MK-I";
     ImVec2 sz = MeasureText(font, 11.5f, tag);
-    DrawShadowText(dl, font, 11.5f, ImVec2(cx - sz.x * 0.5f, y0 + hh + (baseH - sz.y) * 0.5f), kColWarmSand, tag, alpha * 0.85f);
+    DrawShadowText(dl, font, 11.5f, ImVec2(hx - sz.x * 0.5f, y0 + hh + (baseH - sz.y) * 0.5f), kColWarmSand, tag, alpha * 0.85f);
 }
 
 // ----------------------------------------------------------------------------
 // 2. OPTIC_RECON_25X — 2.5x Recon Scope
-// Circular optical tube, brushed bronze-steel bezel, amber sheen, mil-dot reticle
+// Circular optical tube, brushed bronze-steel bezel, amber sheen, FOV-calibrated mil-dots
 // ----------------------------------------------------------------------------
-void RenderRecon25xScope(ImDrawList* dl, float cx, float cy, float sw, float sh, float ads, const CombatRenderSnapshot& snap) {
-    if (ads <= 0.18f) return;
-    const float alpha = SmoothStep(0.18f, 0.82f, ads);
+void RenderRecon25xScope(ImDrawList* dl, float cx, float cy, float sw, float sh, const ScopeRenderContext& ctx) {
+    if (ctx.ads <= 0.18f) return;
+    const float alpha = SmoothStep(0.18f, 0.82f, ctx.ads);
     if (alpha <= 0.01f) return;
 
     const float R = sh * 0.31f * (0.88f + 0.12f * alpha);
+    const float maxSway = R * 0.36f;
+    const float swX = std::isfinite(ctx.swayOffsetX) ? std::clamp(ctx.swayOffsetX, -maxSway, maxSway) : 0.0f;
+    const float swY = std::isfinite(ctx.swayOffsetY) ? std::clamp(ctx.swayOffsetY, -maxSway, maxSway) : 0.0f;
+    const float rx = cx + swX;
+    const float ry = cy + swY;
 
     // Dark peripheral mask outside tube (leaves slight tactical peripheral awareness)
     DrawCircularScopeMask(dl, cx, cy, sw, sh, R, WithAlpha(IM_COL32(6, 5, 5, 255), static_cast<int>(224.0f * alpha)));
@@ -371,50 +423,72 @@ void RenderRecon25xScope(ImDrawList* dl, float cx, float cy, float sw, float sh,
     dl->PathArcTo(ImVec2(cx, cy), R * 0.89f, -2.55f, -1.75f, 20);
     dl->PathStroke(ScaleAlpha(IM_COL32(255, 238, 198, 38), alpha), 2.8f);
 
+    // Exact lens-circle chords for swayed crosshair wires so wires never poke outside bezel!
+    const float chordHalfW = std::sqrt(std::max(1.0f, R * R * 0.96f - swY * swY));
+    const float chordHalfH = std::sqrt(std::max(1.0f, R * R * 0.96f - swX * swX));
+    const float leftEdge  = cx - chordHalfW;
+    const float rightEdge = cx + chordHalfW;
+    const float topEdge   = cy - chordHalfH;
+    const float botEdge   = cy + chordHalfH;
+
     // Tactical crosshairs — thick outer posts tapering to fine center wires
     const ImU32 wireDark  = ScaleAlpha(IM_COL32(10, 9, 8, 228), alpha);
     const ImU32 wireBrass = ScaleAlpha(IM_COL32(236, 184, 92, 225), alpha);
     const float gap = 10.0f;
     const float postStart = R * 0.56f;
 
+    const float lPost = std::max(leftEdge,  rx - postStart);
+    const float rPost = std::min(rightEdge, rx + postStart);
+    const float tPost = std::max(topEdge,   ry - postStart);
+    const float bPost = std::min(botEdge,   ry + postStart);
+
     // Fine center hairs
-    dl->AddLine(ImVec2(cx - postStart, cy), ImVec2(cx - gap, cy), wireDark, 1.35f);
-    dl->AddLine(ImVec2(cx + gap, cy), ImVec2(cx + postStart, cy), wireDark, 1.35f);
-    dl->AddLine(ImVec2(cx, cy - postStart), ImVec2(cx, cy - gap), wireDark, 1.35f);
-    dl->AddLine(ImVec2(cx, cy + gap), ImVec2(cx, cy + postStart), wireDark, 1.35f);
+    if (rx - gap > lPost) dl->AddLine(ImVec2(lPost, ry), ImVec2(rx - gap, ry), wireDark, 1.35f);
+    if (rx + gap < rPost) dl->AddLine(ImVec2(rx + gap, ry), ImVec2(rPost, ry), wireDark, 1.35f);
+    if (ry - gap > tPost) dl->AddLine(ImVec2(rx, tPost), ImVec2(rx, ry - gap), wireDark, 1.35f);
+    if (ry + gap < bPost) dl->AddLine(ImVec2(rx, ry + gap), ImVec2(rx, bPost), wireDark, 1.35f);
 
     // Heavy duplex outer posts
-    dl->AddLine(ImVec2(cx - R * 0.98f, cy), ImVec2(cx - postStart, cy), wireDark, 4.4f);
-    dl->AddLine(ImVec2(cx + postStart, cy), ImVec2(cx + R * 0.98f, cy), wireDark, 4.4f);
-    dl->AddLine(ImVec2(cx, cy + postStart), ImVec2(cx, cy + R * 0.98f), wireDark, 4.4f);
-    dl->AddLine(ImVec2(cx, cy - R * 0.98f), ImVec2(cx, cy - postStart * 1.15f), wireDark, 3.6f);
+    if (lPost > leftEdge)  dl->AddLine(ImVec2(leftEdge, ry), ImVec2(lPost, ry), wireDark, 4.4f);
+    if (rightEdge > rPost) dl->AddLine(ImVec2(rPost, ry), ImVec2(rightEdge, ry), wireDark, 4.4f);
+    if (botEdge > bPost)   dl->AddLine(ImVec2(rx, bPost), ImVec2(rx, botEdge), wireDark, 4.4f);
+    if (tPost > topEdge)   dl->AddLine(ImVec2(rx, topEdge), ImVec2(rx, tPost), wireDark, 3.6f);
 
-    // 3 ballistic drop mil-dots below center with subtle windage ticks
-    const float milStep = R * 0.135f;
+    // FOV-calibrated 20-mrad ballistic drop mil-dots below center with subtle windage ticks
+    const float pxPerMrad = ComputePixelsPerMrad(ctx.camFovDeg, sh);
+    const float milStep = std::clamp(pxPerMrad * 20.0f, R * 0.065f, R * 0.155f);
     for (int i = 1; i <= 3; ++i) {
-        float y = cy + milStep * static_cast<float>(i);
+        float y = ry + milStep * static_cast<float>(i);
+        if (y >= botEdge - 8.0f) break;
         float halfW = 5.0f + static_cast<float>(i) * 3.5f;
-        dl->AddLine(ImVec2(cx - halfW, y), ImVec2(cx + halfW, y), wireDark, 1.4f);
-        dl->AddCircleFilled(ImVec2(cx, y), 2.4f, wireDark, 10);
-        dl->AddCircleFilled(ImVec2(cx, y), 1.3f, wireBrass, 10);
+        dl->AddLine(ImVec2(rx - halfW, y), ImVec2(rx + halfW, y), wireDark, 1.4f);
+        dl->AddCircleFilled(ImVec2(rx, y), 2.4f, wireDark, 10);
+        dl->AddCircleFilled(ImVec2(rx, y), 1.3f, wireBrass, 10);
     }
 
     // Horizontal lead ticks
     for (int side = -1; side <= 1; side += 2) {
         for (int i = 1; i <= 3; ++i) {
-            float x = cx + static_cast<float>(side) * milStep * static_cast<float>(i);
+            float x = rx + static_cast<float>(side) * milStep * static_cast<float>(i);
+            if (x <= leftEdge + 8.0f || x >= rightEdge - 8.0f) continue;
             float h = (i == 2) ? 6.5f : 4.0f;
-            dl->AddLine(ImVec2(x, cy - h), ImVec2(x, cy + h), wireDark, 1.35f);
+            dl->AddLine(ImVec2(x, ry - h), ImVec2(x, ry + h), wireDark, 1.35f);
         }
     }
 
+    // Dynamic bloom ring projected accurately from camFovDeg
+    const float bloomPx = ComputeBloomRadiusPx(ctx.bloomRad, ctx.camFovDeg, sh, R * 0.88f);
+    if (bloomPx > 2.0f) {
+        DrawDynamicBloomRing(dl, rx, ry, bloomPx, alpha, IM_COL32(236, 184, 92, 190));
+    }
+
     // Illuminated warm amber center aim dot
-    dl->AddCircleFilled(ImVec2(cx, cy), 4.2f, ScaleAlpha(IM_COL32(255, 146, 48, 70), alpha), 14);
-    dl->AddCircleFilled(ImVec2(cx, cy), 2.0f, wireBrass, 12);
+    dl->AddCircleFilled(ImVec2(rx, ry), 4.2f, ScaleAlpha(IM_COL32(255, 146, 48, 70), alpha), 14);
+    dl->AddCircleFilled(ImVec2(rx, ry), 2.0f, wireBrass, 12);
 
     // Reload progress ring
-    if (snap.crossbowReloading) {
-        DrawReloadRing(dl, cx, cy, R * 0.14f, snap.crossbowReloadFrac, alpha, kColGoldAccent);
+    if (ctx.reloading) {
+        DrawReloadRing(dl, rx, ry, R * 0.14f, ctx.reloadFrac, alpha, kColGoldAccent);
     }
 
     // Dual-ring brushed bronze-steel bezel (seals mask seam cleanly)
@@ -431,14 +505,19 @@ void RenderRecon25xScope(ImDrawList* dl, float cx, float cy, float sw, float sh,
 
 // ----------------------------------------------------------------------------
 // 3. OPTIC_MARKSMAN_45X — 4.5x Skeleton Marksman Scope
-// Full blackout sniper tube, stadia rangefinder, elevation ticks & live lock readout
+// Full blackout sniper tube, FOV-calibrated mil-radian reticle, stadia & live lock readout
 // ----------------------------------------------------------------------------
-void RenderMarksman45xScope(ImDrawList* dl, float cx, float cy, float sw, float sh, float ads, const CombatRenderSnapshot& snap) {
-    if (ads <= 0.15f) return;
-    const float alpha = SmoothStep(0.15f, 0.80f, ads);
+void RenderMarksman45xScope(ImDrawList* dl, float cx, float cy, float sw, float sh, const ScopeRenderContext& ctx) {
+    if (ctx.ads <= 0.15f) return;
+    const float alpha = SmoothStep(0.15f, 0.80f, ctx.ads);
     if (alpha <= 0.01f) return;
 
     const float R = sh * 0.37f * (0.90f + 0.10f * alpha);
+    const float maxSway = R * 0.38f;
+    const float swX = std::isfinite(ctx.swayOffsetX) ? std::clamp(ctx.swayOffsetX, -maxSway, maxSway) : 0.0f;
+    const float swY = std::isfinite(ctx.swayOffsetY) ? std::clamp(ctx.swayOffsetY, -maxSway, maxSway) : 0.0f;
+    const float rx = cx + swX;
+    const float ry = cy + swY;
 
     // Full dark blackout mask outside tube
     DrawCircularScopeMask(dl, cx, cy, sw, sh, R, WithAlpha(IM_COL32(3, 3, 4, 255), static_cast<int>(250.0f * alpha)));
@@ -451,40 +530,61 @@ void RenderMarksman45xScope(ImDrawList* dl, float cx, float cy, float sw, float 
     const ImU32 wireIllum = ScaleAlpha(IM_COL32(255, 114, 52, 240), alpha);
     const ImU32 wireGold  = ScaleAlpha(kColGoldAccent, alpha);
 
+    // Exact circular lens chord endpoints for swayed mil-radian crosshairs
+    const float chordHalfW = std::sqrt(std::max(1.0f, R * R * 0.98f - swY * swY));
+    const float chordHalfH = std::sqrt(std::max(1.0f, R * R * 0.98f - swX * swX));
+    const float leftEdge  = cx - chordHalfW;
+    const float rightEdge = cx + chordHalfW;
+    const float topEdge   = cy - chordHalfH;
+    const float botEdge   = cy + chordHalfH;
+
     // Ultra-fine full-diameter mil-radian crosshairs
     const float postStart = R * 0.62f;
-    dl->AddLine(ImVec2(cx - postStart, cy), ImVec2(cx + postStart, cy), wireDark, 1.05f);
-    dl->AddLine(ImVec2(cx, cy - postStart), ImVec2(cx, cy + postStart), wireDark, 1.05f);
+    const float lPost = std::max(leftEdge,  rx - postStart);
+    const float rPost = std::min(rightEdge, rx + postStart);
+    const float tPost = std::max(topEdge,   ry - postStart);
+    const float bPost = std::min(botEdge,   ry + postStart);
+    dl->AddLine(ImVec2(lPost, ry), ImVec2(rPost, ry), wireDark, 1.05f);
+    dl->AddLine(ImVec2(rx, tPost), ImVec2(rx, bPost), wireDark, 1.05f);
 
     // Heavy machined duplex outer posts
-    dl->AddLine(ImVec2(cx - R * 0.99f, cy), ImVec2(cx - postStart, cy), wireDark, 5.2f);
-    dl->AddLine(ImVec2(cx + postStart, cy), ImVec2(cx + R * 0.99f, cy), wireDark, 5.2f);
-    dl->AddLine(ImVec2(cx, cy - R * 0.99f), ImVec2(cx, cy - postStart), wireDark, 4.6f);
-    dl->AddLine(ImVec2(cx, cy + postStart), ImVec2(cx, cy + R * 0.99f), wireDark, 5.2f);
+    if (lPost > leftEdge)  dl->AddLine(ImVec2(leftEdge, ry), ImVec2(lPost, ry), wireDark, 5.2f);
+    if (rightEdge > rPost) dl->AddLine(ImVec2(rPost, ry), ImVec2(rightEdge, ry), wireDark, 5.2f);
+    if (tPost > topEdge)   dl->AddLine(ImVec2(rx, topEdge), ImVec2(rx, tPost), wireDark, 4.6f);
+    if (botEdge > bPost)   dl->AddLine(ImVec2(rx, bPost), ImVec2(rx, botEdge), wireDark, 5.2f);
+
+    // Dynamic bloom ring projected accurately from camFovDeg
+    const float bloomPx = ComputeBloomRadiusPx(ctx.bloomRad, ctx.camFovDeg, sh, R * 0.88f);
+    if (bloomPx > 2.0f) {
+        DrawDynamicBloomRing(dl, rx, ry, bloomPx, alpha, IM_COL32(255, 160, 88, 185));
+    }
 
     // Illuminated precision center cross
     const float illLen = R * 0.085f;
-    dl->AddLine(ImVec2(cx - illLen, cy), ImVec2(cx + illLen, cy), wireIllum, 1.4f);
-    dl->AddLine(ImVec2(cx, cy - illLen), ImVec2(cx, cy + illLen), wireIllum, 1.4f);
-    dl->AddCircleFilled(ImVec2(cx, cy), 2.1f, ScaleAlpha(IM_COL32(255, 212, 130, 255), alpha), 12);
+    dl->AddLine(ImVec2(rx - illLen, ry), ImVec2(rx + illLen, ry), wireIllum, 1.4f);
+    dl->AddLine(ImVec2(rx, ry - illLen), ImVec2(rx, ry + illLen), wireIllum, 1.4f);
+    dl->AddCircleFilled(ImVec2(rx, ry), 2.1f, ScaleAlpha(IM_COL32(255, 212, 130, 255), alpha), 12);
 
-    // 5 ballistic elevation drop ticks below center + alternating lead bars
-    const float dropStep = R * 0.095f;
+    // FOV-calibrated 10-mrad elevation drop ticks below center + alternating lead bars
+    const float pxPerMrad = ComputePixelsPerMrad(ctx.camFovDeg, sh);
+    const float dropStep = std::clamp(pxPerMrad * 10.0f, R * 0.048f, R * 0.115f);
     for (int i = 1; i <= 5; ++i) {
-        float y = cy + dropStep * static_cast<float>(i);
+        float y = ry + dropStep * static_cast<float>(i);
+        if (y >= botEdge - 8.0f) break;
         float w = (i % 2 == 0) ? (8.0f + static_cast<float>(i) * 3.8f) : (5.0f + static_cast<float>(i) * 2.0f);
-        dl->AddLine(ImVec2(cx - w, y), ImVec2(cx + w, y), wireDark, 1.35f);
+        dl->AddLine(ImVec2(rx - w, y), ImVec2(rx + w, y), wireDark, 1.35f);
         if (i <= 3) {
-            dl->AddCircleFilled(ImVec2(cx, y), 1.8f, wireIllum, 10);
+            dl->AddCircleFilled(ImVec2(rx, y), 1.8f, wireIllum, 10);
         }
     }
 
-    // Horizontal windage ticks
+    // Horizontal windage ticks (10-mrad calibrated)
     for (int side = -1; side <= 1; side += 2) {
         for (int i = 1; i <= 5; ++i) {
-            float x = cx + static_cast<float>(side) * dropStep * static_cast<float>(i);
+            float x = rx + static_cast<float>(side) * dropStep * static_cast<float>(i);
+            if (x <= leftEdge + 8.0f || x >= rightEdge - 8.0f) continue;
             float h = (i % 2 == 0) ? 7.0f : 4.0f;
-            dl->AddLine(ImVec2(x, cy - h), ImVec2(x, cy + h), wireDark, 1.25f);
+            dl->AddLine(ImVec2(x, ry - h), ImVec2(x, ry + h), wireDark, 1.25f);
         }
     }
 
@@ -506,12 +606,12 @@ void RenderMarksman45xScope(ImDrawList* dl, float cx, float cy, float sw, float 
     }
 
     // Reload progress arc
-    if (snap.crossbowReloading) {
-        DrawReloadRing(dl, cx, cy, R * 0.115f, snap.crossbowReloadFrac, alpha, wireGold);
+    if (ctx.reloading) {
+        DrawReloadRing(dl, rx, ry, R * 0.115f, ctx.reloadFrac, alpha, wireGold);
     }
 
     // Live Rangefinder & Limb Lock Readout (bottom-right inside scope)
-    const ScopeTargetTelemetry tel = ExtractTargetTelemetry(snap);
+    const ScopeTargetTelemetry& tel = ctx.tel;
     char rangeBuf[64];
     char lockBuf[64];
     if (tel.hasTarget) {
@@ -555,17 +655,24 @@ void RenderMarksman45xScope(ImDrawList* dl, float cx, float cy, float sw, float 
 
 // ----------------------------------------------------------------------------
 // 4. OPTIC_THERMAL_RF — Skeleton Thermal Rangefinder
-// Cybernetic octagonal optic, cyan-amber scanlines, weakest-limb lock & chevron
+// Cybernetic octagonal optic, cyan-amber scanlines, weakest-limb lock & swayed chevron
 // ----------------------------------------------------------------------------
-void RenderThermalRangefinder(ImDrawList* dl, float cx, float cy, float sw, float sh, float ads, const CombatRenderSnapshot& snap) {
-    if (ads <= 0.18f) return;
-    const float alpha = SmoothStep(0.18f, 0.82f, ads);
+void RenderThermalRangefinder(ImDrawList* dl, float cx, float cy, float sw, float sh, const ScopeRenderContext& ctx) {
+    if (ctx.ads <= 0.18f) return;
+    const float alpha = SmoothStep(0.18f, 0.82f, ctx.ads);
     if (alpha <= 0.01f) return;
 
     const float scale = 0.88f + 0.12f * alpha;
     const float hw = sh * 0.43f * scale;
     const float hh = sh * 0.30f * scale;
     const float ch = sh * 0.075f * scale;
+
+    const float maxSwayX = hw * 0.35f;
+    const float maxSwayY = hh * 0.35f;
+    const float swX = std::isfinite(ctx.swayOffsetX) ? std::clamp(ctx.swayOffsetX, -maxSwayX, maxSwayX) : 0.0f;
+    const float swY = std::isfinite(ctx.swayOffsetY) ? std::clamp(ctx.swayOffsetY, -maxSwayY, maxSwayY) : 0.0f;
+    const float rx = cx + swX;
+    const float ry = cy + swY;
 
     // 8-vertex chamfered octagon (clockwise in screen space)
     const ImVec2 oct[8] = {
@@ -629,35 +736,47 @@ void RenderThermalRangefinder(ImDrawList* dl, float cx, float cy, float sw, floa
     dl->AddLine(ImVec2(cx + bx - bl, cy + by), ImVec2(cx + bx, cy + by), colAmber, 2.0f);
     dl->AddLine(ImVec2(cx + bx, cy + by), ImVec2(cx + bx, cy + by - bl), colAmber, 2.0f);
 
-    // Dual-color center tactical chevron + cyan horizon rails
+    // Dual-color center tactical chevron + cyan horizon rails (shifted by sway!)
     const float railGap = 24.0f;
-    const float railLen = hw * 0.38f;
-    dl->AddLine(ImVec2(cx - railLen, cy), ImVec2(cx - railGap, cy), colCyan, 1.4f);
-    dl->AddLine(ImVec2(cx + railGap, cy), ImVec2(cx + railLen, cy), colCyan, 1.4f);
-    dl->AddLine(ImVec2(cx, cy - hh * 0.34f), ImVec2(cx, cy - railGap * 0.85f), colCyan, 1.3f);
+    const float railLen = hw * 0.34f;
+    const float railLeft  = std::max(cx - hw + ch * 0.5f, rx - railLen);
+    const float railRight = std::min(cx + hw - ch * 0.5f, rx + railLen);
+    const float railTop   = std::max(cy - hh + ch * 0.5f, ry - hh * 0.34f);
+    if (rx - railGap > railLeft)  dl->AddLine(ImVec2(railLeft, ry), ImVec2(rx - railGap, ry), colCyan, 1.4f);
+    if (rx + railGap < railRight) dl->AddLine(ImVec2(rx + railGap, ry), ImVec2(railRight, ry), colCyan, 1.4f);
+    if (ry - railGap * 0.85f > railTop) dl->AddLine(ImVec2(rx, railTop), ImVec2(rx, ry - railGap * 0.85f), colCyan, 1.3f);
 
-    // Illuminated inverted-V amber chevron whose apex sits precisely at (cx, cy)
-    const float chevW = 13.0f;
-    const float chevH = 11.0f;
-    dl->AddLine(ImVec2(cx - chevW, cy + chevH), ImVec2(cx, cy), ScaleAlpha(IM_COL32(255, 140, 30, 95), alpha), 4.2f);
-    dl->AddLine(ImVec2(cx, cy), ImVec2(cx + chevW, cy + chevH), ScaleAlpha(IM_COL32(255, 140, 30, 95), alpha), 4.2f);
-    dl->AddLine(ImVec2(cx - chevW, cy + chevH), ImVec2(cx, cy), colAmber, 2.0f);
-    dl->AddLine(ImVec2(cx, cy), ImVec2(cx + chevW, cy + chevH), colAmber, 2.0f);
-    dl->AddCircleFilled(ImVec2(cx, cy), 1.8f, ScaleAlpha(IM_COL32(255, 244, 210, 255), alpha), 10);
-
-    // Ballistic range ticks below chevron
-    for (int i = 1; i <= 3; ++i) {
-        float y = cy + chevH + static_cast<float>(i) * 14.0f;
-        float w = 3.5f + static_cast<float>(i) * 2.5f;
-        dl->AddLine(ImVec2(cx - w, y), ImVec2(cx + w, y), colCyan, 1.3f);
+    // Dynamic bloom ring projected accurately from camFovDeg
+    const float bloomPx = ComputeBloomRadiusPx(ctx.bloomRad, ctx.camFovDeg, sh, hh * 0.82f);
+    if (bloomPx > 2.0f) {
+        DrawDynamicBloomRing(dl, rx, ry, bloomPx, alpha, IM_COL32(72, 232, 255, 175));
     }
 
-    if (snap.crossbowReloading) {
-        DrawReloadRing(dl, cx, cy, 32.0f, snap.crossbowReloadFrac, alpha, kColCyan);
+    // Illuminated inverted-V amber chevron whose apex sits precisely at (rx, ry)
+    const float chevW = 13.0f;
+    const float chevH = 11.0f;
+    dl->AddLine(ImVec2(rx - chevW, ry + chevH), ImVec2(rx, ry), ScaleAlpha(IM_COL32(255, 140, 30, 95), alpha), 4.2f);
+    dl->AddLine(ImVec2(rx, ry), ImVec2(rx + chevW, ry + chevH), ScaleAlpha(IM_COL32(255, 140, 30, 95), alpha), 4.2f);
+    dl->AddLine(ImVec2(rx - chevW, ry + chevH), ImVec2(rx, ry), colAmber, 2.0f);
+    dl->AddLine(ImVec2(rx, ry), ImVec2(rx + chevW, ry + chevH), colAmber, 2.0f);
+    dl->AddCircleFilled(ImVec2(rx, ry), 1.8f, ScaleAlpha(IM_COL32(255, 244, 210, 255), alpha), 10);
+
+    // FOV-calibrated ballistic range ticks (12-mrad step) below chevron
+    const float pxPerMrad = ComputePixelsPerMrad(ctx.camFovDeg, sh);
+    const float tickStep = std::clamp(pxPerMrad * 12.0f, 11.0f, 26.0f);
+    for (int i = 1; i <= 3; ++i) {
+        float y = ry + chevH + static_cast<float>(i) * tickStep;
+        if (y >= cy + hh - 16.0f) break;
+        float w = 3.5f + static_cast<float>(i) * 2.5f;
+        dl->AddLine(ImVec2(rx - w, y), ImVec2(rx + w, y), colCyan, 1.3f);
+    }
+
+    if (ctx.reloading) {
+        DrawReloadRing(dl, rx, ry, 32.0f, ctx.reloadFrac, alpha, kColCyan);
     }
 
     // Live Cyber-Telemetry Readouts in all 4 visor corners
-    const ScopeTargetTelemetry tel = ExtractTargetTelemetry(snap);
+    const ScopeTargetTelemetry& tel = ctx.tel;
     ImFont* font = ImGui::GetFont();
 
     // Top-left status
@@ -700,6 +819,29 @@ void RenderThermalRangefinder(ImDrawList* dl, float cx, float cy, float sw, floa
     ImVec2 lSz = MeasureText(font, 12.0f, lockBuf);
     DrawShadowText(dl, font, 12.0f, ImVec2(cx + bx - lSz.x - 8.0f, cy + by - 22.0f),
                    tel.hasTarget ? kColThermalAmber : kColCyan, lockBuf, alpha * 0.92f);
+}
+
+void RenderScopeForOptic(ImDrawList* dl, float sw, float sh, OpticType optic, const ScopeRenderContext& ctx) {
+    if (!dl || sw <= 1.0f || sh <= 1.0f || optic == OPTIC_IRON) return;
+    const float cx = sw * 0.5f;
+    const float cy = sh * 0.5f;
+    switch (optic) {
+        case OPTIC_REFLEX:
+            RenderReflexOptic(dl, cx, cy, sh, ctx);
+            break;
+        case OPTIC_RECON_25X:
+            RenderRecon25xScope(dl, cx, cy, sw, sh, ctx);
+            break;
+        case OPTIC_MARKSMAN_45X:
+            RenderMarksman45xScope(dl, cx, cy, sw, sh, ctx);
+            break;
+        case OPTIC_THERMAL_RF:
+            RenderThermalRangefinder(dl, cx, cy, sw, sh, ctx);
+            break;
+        case OPTIC_IRON:
+        default:
+            break;
+    }
 }
 
 // Mini optic reticle preview badge drawn inside the Workbench right-hand panel
@@ -926,7 +1068,10 @@ bool WeaponModStats::IsStock() const {
            NearlyEqual(adsSpeedMult, 1.0f) &&
            NearlyEqual(swayMult, 1.0f) &&
            NearlyEqual(spreadMult, 1.0f) &&
-           NearlyEqual(recoilMult, 1.0f);
+           NearlyEqual(recoilMult, 1.0f) &&
+           NearlyEqual(projectileSpeedMult, 1.0f) &&
+           NearlyEqual(rangeMult, 1.0f) &&
+           NearlyEqual(targetOpticZoom, 1.0f);
 }
 
 // ============================================================================
@@ -954,19 +1099,21 @@ void WeaponModSystem::RegisterBuiltInMods() {
             "1.0x BASELINE | UNOBSTRUCTED 3D RAIL",
             "Factory-calibrated 3D iron sight rail. Zero optical occlusion and instant target transition.",
             RSLOT_OPTIC, OPTIC_IRON);
+        m.targetOpticZoom = 1.0f;
         RegisterMod(m);
     }
     {
         auto m = MakeMod(
             "optic_reflex",
             "Wasteland Reflex Sight",
-            "1.14x REFLEX | +25% ADS | -28% SWAY | -22% SPREAD",
+            "1.18x REFLEX | +25% ADS | -28% SWAY | -22% SPREAD",
             "Open desert-bronze reflex hood with a luminous amber-red ring & dot reticle for rapid close-mid target acquisition.",
             RSLOT_OPTIC, OPTIC_REFLEX);
-        m.adsFovMult   = 0.88f;
-        m.adsSpeedMult = 1.25f;
-        m.swayMult     = 0.72f;
-        m.spreadMult   = 0.78f;
+        m.adsFovMult      = 0.88f;
+        m.adsSpeedMult    = 1.25f;
+        m.swayMult        = 0.72f;
+        m.spreadMult      = 0.78f;
+        m.targetOpticZoom = 1.18f;
         RegisterMod(m);
     }
     {
@@ -976,11 +1123,12 @@ void WeaponModSystem::RegisterBuiltInMods() {
             "2.5x ZOOM | -55% SPREAD | -38% SWAY | +5% CUT",
             "Tactical bronze-steel optical tube with amber-coated lens, ballistic mil-dots, and horizontal lead ticks.",
             RSLOT_OPTIC, OPTIC_RECON_25X);
-        m.adsFovMult    = 0.56f;
-        m.adsSpeedMult  = 0.92f;
-        m.swayMult      = 0.62f;
-        m.spreadMult    = 0.45f;
-        m.cutDamageMult = 1.05f;
+        m.adsFovMult      = 0.56f;
+        m.adsSpeedMult    = 0.92f;
+        m.swayMult        = 0.62f;
+        m.spreadMult      = 0.45f;
+        m.cutDamageMult   = 1.05f;
+        m.targetOpticZoom = 2.5f;
         RegisterMod(m);
     }
     {
@@ -990,12 +1138,13 @@ void WeaponModSystem::RegisterBuiltInMods() {
             "4.5x SNIPER | -75% SPREAD | +12% CUT | +10% AP",
             "Oldworld precision sniper optic featuring a stadia rangefinder, elevation drop ticks, and live range & limb-lock telemetry.",
             RSLOT_OPTIC, OPTIC_MARKSMAN_45X);
-        m.adsFovMult     = 0.34f;
-        m.adsSpeedMult   = 0.80f;
-        m.swayMult       = 0.52f;
-        m.spreadMult     = 0.25f;
-        m.cutDamageMult  = 1.12f;
-        m.armourPenBonus = 0.10f;
+        m.adsFovMult      = 0.34f;
+        m.adsSpeedMult    = 0.80f;
+        m.swayMult        = 0.52f;
+        m.spreadMult      = 0.25f;
+        m.cutDamageMult   = 1.12f;
+        m.armourPenBonus  = 0.10f;
+        m.targetOpticZoom = 4.5f;
         RegisterMod(m);
     }
     {
@@ -1006,11 +1155,12 @@ void WeaponModSystem::RegisterBuiltInMods() {
             "Cybernetic Skeleton visor optic that auto-highlights enemy limb capsules in thermal amber while ADSing and scans weakest limbs.",
             RSLOT_OPTIC, OPTIC_THERMAL_RF);
         m.setsThermalHighlight = true;
-        m.adsFovMult     = 0.52f;
-        m.adsSpeedMult   = 1.08f;
-        m.swayMult       = 0.58f;
-        m.spreadMult     = 0.42f;
-        m.armourPenBonus = 0.08f;
+        m.adsFovMult      = 0.52f;
+        m.adsSpeedMult    = 1.08f;
+        m.swayMult        = 0.58f;
+        m.spreadMult      = 0.42f;
+        m.armourPenBonus  = 0.08f;
+        m.targetOpticZoom = 2.0f;
         RegisterMod(m);
     }
 
@@ -1030,39 +1180,45 @@ void WeaponModSystem::RegisterBuiltInMods() {
         auto m = MakeMod(
             "limbs_reinforced_steel",
             "Reinforced Steel Limbs",
-            "+22% DMG | +10% AP | -12% RELOAD SPD",
+            "+22% DMG | +15% VEL | +12% RNG | +10% AP | -12% RLD",
             "Heavy laminated steel prod that punches bolts straight through samurai plate at the cost of slower cocking.",
             RSLOT_LIMBS);
-        m.cutDamageMult   = 1.22f;
-        m.bluntDamageMult = 1.22f;
-        m.armourPenBonus  = 0.10f;
-        m.reloadSpeedMult = 0.88f;
+        m.cutDamageMult       = 1.22f;
+        m.bluntDamageMult     = 1.22f;
+        m.armourPenBonus      = 0.10f;
+        m.reloadSpeedMult     = 0.88f;
+        m.projectileSpeedMult = 1.15f;
+        m.rangeMult           = 1.12f;
         RegisterMod(m);
     }
     {
         auto m = MakeMod(
             "limbs_quickdraw_composite",
             "Quick-Draw Composite Limbs",
-            "+28% RELOAD | +15% ADS SPD | -6% DMG",
+            "+28% RLD | +15% ADS | +6% VEL | +4% RNG | -6% DMG",
             "Lightweight bone-and-sinew laminated limbs built for blistering fire rate and snappy snap-shooting.",
             RSLOT_LIMBS);
-        m.reloadSpeedMult = 1.28f;
-        m.adsSpeedMult    = 1.15f;
-        m.cutDamageMult   = 0.94f;
-        m.bluntDamageMult = 0.94f;
+        m.reloadSpeedMult     = 1.28f;
+        m.adsSpeedMult        = 1.15f;
+        m.cutDamageMult       = 0.94f;
+        m.bluntDamageMult     = 0.94f;
+        m.projectileSpeedMult = 1.06f;
+        m.rangeMult           = 1.04f;
         RegisterMod(m);
     }
     {
         auto m = MakeMod(
             "limbs_oldworld_alloy",
             "Oldworld Alloy Prod",
-            "+14% DMG | +14% RELOAD | -15% RECOIL",
+            "+14% DMG | +24% VEL | +20% RNG | +14% RLD | -15% RECOIL",
             "Recovered Second Empire spring-alloy prod delivering high kinetic transfer with minimal string kick.",
             RSLOT_LIMBS);
-        m.cutDamageMult   = 1.14f;
-        m.bluntDamageMult = 1.14f;
-        m.reloadSpeedMult = 1.14f;
-        m.recoilMult      = 0.85f;
+        m.cutDamageMult       = 1.14f;
+        m.bluntDamageMult     = 1.14f;
+        m.reloadSpeedMult     = 1.14f;
+        m.recoilMult          = 0.85f;
+        m.projectileSpeedMult = 1.24f;
+        m.rangeMult           = 1.20f;
         RegisterMod(m);
     }
 
@@ -1140,24 +1296,27 @@ void WeaponModSystem::RegisterBuiltInMods() {
         auto m = MakeMod(
             "trigger_broadhead_rail",
             "Broadhead Serrated Rail",
-            "+25% BLEED | +15% SEVER | +10% CUT",
+            "+25% BLEED | +15% SEVER | +10% CUT | -6% VEL",
             "Widened flight groove tuned to launch brutal broadhead bolts that tear arteries and sever weakened limbs.",
             RSLOT_TRIGGER);
-        m.bleedMult      = 1.25f;
-        m.severForceMult = 1.15f;
-        m.cutDamageMult  = 1.10f;
+        m.bleedMult           = 1.25f;
+        m.severForceMult      = 1.15f;
+        m.cutDamageMult       = 1.10f;
+        m.projectileSpeedMult = 0.94f;
         RegisterMod(m);
     }
     {
         auto m = MakeMod(
             "trigger_ap_track",
             "Armour-Piercing Track",
-            "+22% AP | +12% DMG",
+            "+22% AP | +22% VEL | +18% RNG | +12% DMG",
             "Low-friction hardened guide rail maximizing bolt velocity and hardened bodkin penetration.",
             RSLOT_TRIGGER);
-        m.armourPenBonus  = 0.22f;
-        m.cutDamageMult   = 1.12f;
-        m.bluntDamageMult = 1.12f;
+        m.armourPenBonus      = 0.22f;
+        m.cutDamageMult       = 1.12f;
+        m.bluntDamageMult     = 1.12f;
+        m.projectileSpeedMult = 1.22f;
+        m.rangeMult           = 1.18f;
         RegisterMod(m);
     }
 
@@ -1332,10 +1491,13 @@ void WeaponModSystem::RegisterMod(const WeaponModDef& def) {
     clean.reloadSpeedMult = SanitizeMult(clean.reloadSpeedMult, 0.35f, 3.0f);
     clean.adsFovMult      = SanitizeMult(clean.adsFovMult,      0.18f, 1.25f);
     clean.adsSpeedMult    = SanitizeMult(clean.adsSpeedMult,    0.35f, 3.0f);
-    clean.swayMult        = SanitizeMult(clean.swayMult,        0.10f, 2.5f);
-    clean.spreadMult      = SanitizeMult(clean.spreadMult,      0.10f, 2.5f);
-    clean.recoilMult      = SanitizeMult(clean.recoilMult,      0.10f, 2.5f);
-    clean.armourPenBonus  = SanitizeAdd(clean.armourPenBonus,  -0.50f, 0.85f);
+    clean.swayMult            = SanitizeMult(clean.swayMult,            0.10f, 2.5f);
+    clean.spreadMult          = SanitizeMult(clean.spreadMult,          0.10f, 2.5f);
+    clean.recoilMult          = SanitizeMult(clean.recoilMult,          0.10f, 2.5f);
+    clean.projectileSpeedMult = SanitizeMult(clean.projectileSpeedMult, 0.50f, 2.0f);
+    clean.rangeMult           = SanitizeMult(clean.rangeMult,           0.50f, 2.0f);
+    clean.targetOpticZoom     = SanitizeMult(clean.targetOpticZoom,     1.00f, 8.0f);
+    clean.armourPenBonus      = SanitizeAdd(clean.armourPenBonus,      -0.50f, 0.85f);
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = idToIndex_.find(clean.id);
@@ -1422,14 +1584,36 @@ bool WeaponModSystem::IsRangedSlot(WeaponModSlot slot) {
     return slot >= RSLOT_OPTIC && slot < RSLOT_COUNT;
 }
 
+std::string WeaponModSystem::NormalizeWeaponLookupKey(const std::string& rawKey) {
+    std::string norm;
+    norm.reserve(rawKey.size());
+    for (char ch : rawKey) {
+        if (ch == '[' || ch == ']' || ch == '\r' || ch == '\n' || ch == '=') continue;
+        unsigned char uch = static_cast<unsigned char>(ch);
+        if (uch < 0x20u || std::isspace(uch)) continue;
+        norm.push_back(static_cast<char>(std::tolower(uch)));
+    }
+    return norm;
+}
+
 std::string WeaponModSystem::SanitizeWeaponKey(const std::string& rawKey, bool isCrossbowFallback) {
     std::string out;
     out.reserve(rawKey.size());
+    bool prevSpace = false;
     for (char ch : rawKey) {
         if (ch == '[' || ch == ']' || ch == '\r' || ch == '\n' || ch == '=') {
             continue;
         }
-        if (static_cast<unsigned char>(ch) < 0x20u) continue;
+        unsigned char uch = static_cast<unsigned char>(ch);
+        if (uch < 0x20u) continue;
+        if (std::isspace(uch)) {
+            if (!out.empty() && !prevSpace) {
+                out.push_back(' ');
+                prevSpace = true;
+            }
+            continue;
+        }
+        prevSpace = false;
         out.push_back(ch);
     }
     out = TrimWhitespace(out);
@@ -1439,7 +1623,33 @@ std::string WeaponModSystem::SanitizeWeaponKey(const std::string& rawKey, bool i
     if (out.size() > 96) {
         out.resize(96);
     }
+
+    // Canonicalize known Kenshi spacing/case aliases (e.g. Dev Room "Tooth Pick" -> "Toothpick")
+    const std::string norm = NormalizeWeaponLookupKey(out);
+    if (norm == "toothpick")         return "Toothpick";
+    if (norm == "junkbow")           return "Junkbow";
+    if (norm == "ranger")            return "Ranger";
+    if (norm == "springbat")         return "Spring Bat";
+    if (norm == "oldworldbowmki")    return "Oldworld Bow MkI";
+    if (norm == "oldworldbowmkii")   return "Oldworld Bow MkII";
+    if (norm == "eagle'scross" || norm == "eaglescross") return "Eagle's Cross";
+
     return out;
+}
+
+std::string WeaponModSystem::ResolveLoadoutKeyUnlocked(const std::string& sanitizedKey) const {
+    if (loadouts_.find(sanitizedKey) != loadouts_.end()) {
+        return sanitizedKey;
+    }
+    const std::string wantNorm = NormalizeWeaponLookupKey(sanitizedKey);
+    if (!wantNorm.empty()) {
+        for (const auto& kv : loadouts_) {
+            if (NormalizeWeaponLookupKey(kv.first) == wantNorm) {
+                return kv.first;
+            }
+        }
+    }
+    return sanitizedKey;
 }
 
 // ============================================================================
@@ -1449,7 +1659,8 @@ std::string WeaponModSystem::SanitizeWeaponKey(const std::string& rawKey, bool i
 WeaponModLoadout WeaponModSystem::GetLoadout(const std::string& weaponKey) const {
     std::string key = SanitizeWeaponKey(weaponKey, activeIsCrossbow_);
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = loadouts_.find(key);
+    std::string resolved = ResolveLoadoutKeyUnlocked(key);
+    auto it = loadouts_.find(resolved);
     if (it != loadouts_.end()) {
         return it->second;
     }
@@ -1468,7 +1679,8 @@ bool WeaponModSystem::SetSlotMod(const std::string& weaponKey, WeaponModSlot slo
         if (!def || def->slot != slot) {
             return false;
         }
-        auto& loadout = loadouts_[key];
+        std::string resolved = ResolveLoadoutKeyUnlocked(key);
+        auto& loadout = loadouts_[resolved];
         loadout.SetSlotModId(slot, def->id);
         if (autoSave_) {
             shouldSave = true;
@@ -1491,7 +1703,8 @@ void WeaponModSystem::ResetWeaponToStock(const std::string& weaponKey, bool isCr
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = loadouts_.find(key);
+        std::string resolved = ResolveLoadoutKeyUnlocked(key);
+        auto it = loadouts_.find(resolved);
         if (it != loadouts_.end()) {
             it->second.ResetToStock(isCrossbow);
         }
@@ -1515,8 +1728,9 @@ void WeaponModSystem::ResetAllLoadouts() {
 WeaponModStats WeaponModSystem::ComputeStatsUnlocked(const std::string& weaponKey, bool isCrossbow) const {
     WeaponModStats st;
     std::string key = SanitizeWeaponKey(weaponKey, isCrossbow);
+    std::string resolved = ResolveLoadoutKeyUnlocked(key);
 
-    auto it = loadouts_.find(key);
+    auto it = loadouts_.find(resolved);
     if (it == loadouts_.end()) {
         return st;
     }
@@ -1536,46 +1750,52 @@ WeaponModStats WeaponModSystem::ComputeStatsUnlocked(const std::string& weaponKe
         if (slot == RSLOT_OPTIC) {
             st.optic = def->opticType;
             st.opticName = GetOpticName(st.optic);
+            st.targetOpticZoom = def->targetOpticZoom;
             if (def->setsThermalHighlight) {
                 st.thermalHighlight = true;
             }
         }
 
-        st.cutDamageMult   *= def->cutDamageMult;
-        st.bluntDamageMult *= def->bluntDamageMult;
-        st.bleedMult       *= def->bleedMult;
-        st.severForceMult  *= def->severForceMult;
-        st.armourPenBonus  += def->armourPenBonus;
+        st.cutDamageMult       *= def->cutDamageMult;
+        st.bluntDamageMult     *= def->bluntDamageMult;
+        st.bleedMult           *= def->bleedMult;
+        st.severForceMult      *= def->severForceMult;
+        st.armourPenBonus      += def->armourPenBonus;
 
-        st.swingSpeedMult  *= def->swingSpeedMult;
-        st.weaponReachMult *= def->weaponReachMult;
-        st.parryWindowMult *= def->parryWindowMult;
+        st.swingSpeedMult      *= def->swingSpeedMult;
+        st.weaponReachMult     *= def->weaponReachMult;
+        st.parryWindowMult     *= def->parryWindowMult;
 
-        st.reloadSpeedMult *= def->reloadSpeedMult;
-        st.adsFovMult      *= def->adsFovMult;
-        st.adsSpeedMult    *= def->adsSpeedMult;
-        st.swayMult        *= def->swayMult;
-        st.spreadMult      *= def->spreadMult;
-        st.recoilMult      *= def->recoilMult;
+        st.reloadSpeedMult     *= def->reloadSpeedMult;
+        st.adsFovMult          *= def->adsFovMult;
+        st.adsSpeedMult        *= def->adsSpeedMult;
+        st.swayMult            *= def->swayMult;
+        st.spreadMult          *= def->spreadMult;
+        st.recoilMult          *= def->recoilMult;
+        st.projectileSpeedMult *= def->projectileSpeedMult;
+        st.rangeMult           *= def->rangeMult;
     }
 
     // Clamp every computed stat to sane, finite bounds
-    st.cutDamageMult   = SanitizeMult(st.cutDamageMult,   0.25f, 4.00f);
-    st.bluntDamageMult = SanitizeMult(st.bluntDamageMult, 0.25f, 4.00f);
-    st.bleedMult       = SanitizeMult(st.bleedMult,       0.25f, 4.00f);
-    st.severForceMult  = SanitizeMult(st.severForceMult,  0.25f, 4.00f);
-    st.armourPenBonus  = SanitizeAdd(st.armourPenBonus,  -0.50f, 0.85f);
+    st.cutDamageMult       = SanitizeMult(st.cutDamageMult,       0.25f, 4.00f);
+    st.bluntDamageMult     = SanitizeMult(st.bluntDamageMult,     0.25f, 4.00f);
+    st.bleedMult           = SanitizeMult(st.bleedMult,           0.25f, 4.00f);
+    st.severForceMult      = SanitizeMult(st.severForceMult,      0.25f, 4.00f);
+    st.armourPenBonus      = SanitizeAdd(st.armourPenBonus,      -0.50f, 0.85f);
 
-    st.swingSpeedMult  = SanitizeMult(st.swingSpeedMult,  0.40f, 2.50f);
-    st.weaponReachMult = SanitizeMult(st.weaponReachMult, 0.60f, 2.00f);
-    st.parryWindowMult = SanitizeMult(st.parryWindowMult, 0.40f, 2.50f);
+    st.swingSpeedMult      = SanitizeMult(st.swingSpeedMult,      0.40f, 2.50f);
+    st.weaponReachMult     = SanitizeMult(st.weaponReachMult,     0.60f, 2.00f);
+    st.parryWindowMult     = SanitizeMult(st.parryWindowMult,     0.40f, 2.50f);
 
-    st.reloadSpeedMult = SanitizeMult(st.reloadSpeedMult, 0.35f, 3.00f);
-    st.adsFovMult      = SanitizeMult(st.adsFovMult,      0.18f, 1.25f);
-    st.adsSpeedMult    = SanitizeMult(st.adsSpeedMult,    0.35f, 3.00f);
-    st.swayMult        = SanitizeMult(st.swayMult,        0.10f, 2.50f);
-    st.spreadMult      = SanitizeMult(st.spreadMult,      0.10f, 2.50f);
-    st.recoilMult      = SanitizeMult(st.recoilMult,      0.10f, 2.50f);
+    st.reloadSpeedMult     = SanitizeMult(st.reloadSpeedMult,     0.35f, 3.00f);
+    st.adsFovMult          = SanitizeMult(st.adsFovMult,          0.18f, 1.25f);
+    st.adsSpeedMult        = SanitizeMult(st.adsSpeedMult,        0.35f, 3.00f);
+    st.swayMult            = SanitizeMult(st.swayMult,            0.10f, 2.50f);
+    st.spreadMult          = SanitizeMult(st.spreadMult,          0.10f, 2.50f);
+    st.recoilMult          = SanitizeMult(st.recoilMult,          0.10f, 2.50f);
+    st.projectileSpeedMult = SanitizeMult(st.projectileSpeedMult, 0.50f, 2.00f);
+    st.rangeMult           = SanitizeMult(st.rangeMult,           0.50f, 2.00f);
+    st.targetOpticZoom     = SanitizeMult(st.targetOpticZoom,     1.00f, 8.00f);
 
     return st;
 }
@@ -1602,7 +1822,8 @@ std::string WeaponModSystem::CycleSlotMod(const std::string& weaponKey, WeaponMo
         }
         if (slotMods.empty()) return "";
 
-        auto& lo = loadouts_[key];
+        std::string resolved = ResolveLoadoutKeyUnlocked(key);
+        auto& lo = loadouts_[resolved];
         const std::string& curId = lo.GetSlotModId(slot);
         int curIdx = 0;
         for (size_t i = 0; i < slotMods.size(); ++i) {
@@ -1886,37 +2107,37 @@ void WeaponModSystem::DrawScopeOverlay(
     float sw,
     float sh,
     const CombatRenderSnapshot& snap,
-    const WeaponModStats& stats) const
+    const WeaponModStats& stats,
+    float swayOffsetX,
+    float swayOffsetY,
+    float bloomRad,
+    float camFovDeg) const
 {
 #ifdef BEEPFP_HEADLESS_TEST
     (void)dl; (void)sw; (void)sh; (void)snap; (void)stats;
+    (void)swayOffsetX; (void)swayOffsetY; (void)bloomRad; (void)camFovDeg;
     return;
 #else
     if (!dl || sw <= 1.0f || sh <= 1.0f) return;
     if (!snap.fpEnabled || !snap.crossbowEquipped || snap.hideFpHudForUi) return;
     if (stats.optic == OPTIC_IRON) return; // Keep calibrated 3D iron sights unobstructed
 
-    const float ads = std::clamp(snap.crossbowAdsBlend, 0.0f, 1.0f);
-    const float cx = sw * 0.5f;
-    const float cy = sh * 0.5f;
+    ScopeRenderContext ctx;
+    ctx.ads = std::clamp(snap.crossbowAdsBlend, 0.0f, 1.0f);
+    ctx.reloading = snap.crossbowReloading;
+    ctx.reloadFrac = snap.crossbowReloadFrac;
+    ctx.swayOffsetX = swayOffsetX;
+    ctx.swayOffsetY = swayOffsetY;
+    ctx.bloomRad = bloomRad;
+    float derivedFov = (std::isfinite(snap.camFovYRad) && snap.camFovYRad > 0.05f)
+        ? (snap.camFovYRad * RAD2DEG)
+        : 60.0f;
+    ctx.camFovDeg = (std::isfinite(camFovDeg) && camFovDeg >= 5.0f && camFovDeg <= 150.0f)
+        ? camFovDeg
+        : derivedFov;
+    ctx.tel = ExtractTargetTelemetry(snap);
 
-    switch (stats.optic) {
-        case OPTIC_REFLEX:
-            RenderReflexOptic(dl, cx, cy, sh, ads, snap);
-            break;
-        case OPTIC_RECON_25X:
-            RenderRecon25xScope(dl, cx, cy, sw, sh, ads, snap);
-            break;
-        case OPTIC_MARKSMAN_45X:
-            RenderMarksman45xScope(dl, cx, cy, sw, sh, ads, snap);
-            break;
-        case OPTIC_THERMAL_RF:
-            RenderThermalRangefinder(dl, cx, cy, sw, sh, ads, snap);
-            break;
-        case OPTIC_IRON:
-        default:
-            break;
-    }
+    RenderScopeForOptic(dl, sw, sh, stats.optic, ctx);
 #endif
 }
 
@@ -1924,9 +2145,60 @@ void WeaponModSystem::DrawScopeOverlay(
     ImDrawList* dl,
     float sw,
     float sh,
-    const CombatRenderSnapshot& snap) const
+    const CombatRenderSnapshot& snap,
+    float swayOffsetX,
+    float swayOffsetY,
+    float bloomRad,
+    float camFovDeg) const
 {
-    DrawScopeOverlay(dl, sw, sh, snap, GetActiveWeaponStats());
+    DrawScopeOverlay(dl, sw, sh, snap, GetActiveWeaponStats(), swayOffsetX, swayOffsetY, bloomRad, camFovDeg);
+}
+
+void WeaponModSystem::DrawScopeOverlay(
+    ImDrawList* dl,
+    float sw,
+    float sh,
+    float adsBlend,
+    const WeaponModStats& stats,
+    float rangeM,
+    bool limbLocked,
+    const char* aimedLimbName,
+    bool isLoaded,
+    float reloadFrac,
+    float swayOffsetX,
+    float swayOffsetY,
+    float bloomRad,
+    float camFovDeg) const
+{
+#ifdef BEEPFP_HEADLESS_TEST
+    (void)dl; (void)sw; (void)sh; (void)adsBlend; (void)stats; (void)rangeM;
+    (void)limbLocked; (void)aimedLimbName; (void)isLoaded; (void)reloadFrac;
+    (void)swayOffsetX; (void)swayOffsetY; (void)bloomRad; (void)camFovDeg;
+    return;
+#else
+    if (!dl || sw <= 1.0f || sh <= 1.0f || stats.optic == OPTIC_IRON) return;
+    const float ads = std::isfinite(adsBlend) ? std::clamp(adsBlend, 0.0f, 1.0f) : 0.0f;
+    if (ads <= 0.01f) return;
+
+    ScopeRenderContext ctx;
+    ctx.ads = ads;
+    ctx.reloading = !isLoaded && std::isfinite(reloadFrac) && reloadFrac > 0.005f && reloadFrac < 0.995f;
+    ctx.reloadFrac = std::isfinite(reloadFrac) ? std::clamp(reloadFrac, 0.0f, 1.0f) : 0.0f;
+    ctx.swayOffsetX = swayOffsetX;
+    ctx.swayOffsetY = swayOffsetY;
+    ctx.bloomRad = bloomRad;
+    ctx.camFovDeg = (std::isfinite(camFovDeg) && camFovDeg >= 5.0f && camFovDeg <= 150.0f) ? camFovDeg : 60.0f;
+
+    ctx.tel.hasTarget = limbLocked || (std::isfinite(rangeM) && rangeM > 0.05f);
+    ctx.tel.distMeters = (std::isfinite(rangeM) && rangeM > 0.0f) ? rangeM : 0.0f;
+    if (aimedLimbName && *aimedLimbName) {
+        ctx.tel.lockLimb = aimedLimbName;
+        for (char& ch : ctx.tel.lockLimb) {
+            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+    }
+    RenderScopeForOptic(dl, sw, sh, stats.optic, ctx);
+#endif
 }
 
 void WeaponModSystem::DrawWorkbenchOverlay(
@@ -2206,7 +2478,15 @@ void WeaponModSystem::DrawWorkbenchOverlay(
                 // 2. Optic Zoom
                 float zoom = curStats.EffectiveZoom();
                 std::snprintf(buf, sizeof(buf), "%.2fx", zoom);
-                DrawStatComparisonBar("Optic Zoom", zoom / 3.2f, 1.0f / 3.2f, zoom - 1.0f, buf);
+                DrawStatComparisonBar("Optic Zoom", zoom / 5.0f, 1.0f / 5.0f, zoom - 1.0f, buf);
+
+                // 3. Bolt Velocity & Range
+                float ballistics = 0.5f * curStats.projectileSpeedMult + 0.5f * curStats.rangeMult;
+                float ballisticsPct = (ballistics - 1.0f) * 100.0f;
+                std::snprintf(buf, sizeof(buf), "VEL %+.0f%% | RNG %+.0f%%",
+                              (curStats.projectileSpeedMult - 1.0f) * 100.0f,
+                              (curStats.rangeMult - 1.0f) * 100.0f);
+                DrawStatComparisonBar("Velocity & Range", ballistics / 1.75f, 1.0f / 1.75f, ballisticsPct, buf);
 
                 // 3. Precision (lower spreadMult is better!)
                 float precFactor = 1.0f / std::max(0.15f, curStats.spreadMult);

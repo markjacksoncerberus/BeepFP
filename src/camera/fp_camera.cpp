@@ -76,8 +76,8 @@ void FirstPersonCamera::SetTrueHeadWorldPos(const Vec3& pos) {
             return;
         }
         // Record standing/running vertical head height AND forward spine lean along character facing
-        // (supports short Hivers up through max-height/long-leg giants up to ~52u!)
-        if (!isDowned && !isStumb && !GetWasdMovement().IsAirborne() && off.y >= 10.0f && off.y <= 52.0f) {
+        // (supports tiny/crouched Hivers down to ~6u through max-height/long-leg giants up to ~52u!)
+        if (!isDowned && !isStumb && !GetWasdMovement().IsAirborne() && off.y >= 6.0f && off.y <= 52.0f) {
             lastHeadOffset_ = {0.0f, off.y, 0.0f};
             float fwdLean = off.Dot(GetFlatForward());
             if (std::isfinite(fwdLean)) {
@@ -91,10 +91,10 @@ void FirstPersonCamera::SetTrueHeadWorldPos(const Vec3& pos) {
 
 void FirstPersonCamera::SetCharacterProportions(float heightScale, float bodyBulk) {
     if (std::isfinite(heightScale)) {
-        charHeightScale_ = std::clamp(heightScale, 0.70f, 2.25f);
+        charHeightScale_ = std::clamp(heightScale, 0.55f, 2.25f);
     }
     if (std::isfinite(bodyBulk)) {
-        charBodyBulk_ = std::clamp(bodyBulk, 0.80f, 2.25f);
+        charBodyBulk_ = std::clamp(bodyBulk, 0.60f, 2.25f);
     }
 }
 
@@ -137,6 +137,13 @@ void FirstPersonCamera::SetEnabled(bool enabled) {
         crossbowAdsTarget_ = false;
         crossbowAdsBlend_ = 0.0f;
         crossbowFovKick_ = 0.0f;
+        recoilPendingPitch_ = 0.0f;
+        recoilPendingYaw_ = 0.0f;
+        recoilRecoverPitch_ = 0.0f;
+        recoilRecoverYaw_ = 0.0f;
+        holdingCrossbowForSway_ = false;
+        aimSwayPitch_ = 0.0f;
+        aimSwayYaw_ = 0.0f;
         trueHeadValid_ = false;
         eyeValid_ = false;
 
@@ -234,6 +241,13 @@ void FirstPersonCamera::ResetOnWorldUnload() {
     crossbowAdsTarget_ = false;
     crossbowAdsBlend_ = 0.0f;
     crossbowFovKick_ = 0.0f;
+    recoilPendingPitch_ = 0.0f;
+    recoilPendingYaw_ = 0.0f;
+    recoilRecoverPitch_ = 0.0f;
+    recoilRecoverYaw_ = 0.0f;
+    holdingCrossbowForSway_ = false;
+    aimSwayPitch_ = 0.0f;
+    aimSwayYaw_ = 0.0f;
     lAltDown_ = false;
     lAltTainted_ = false;
     lAltHoldSec_ = 0.0f;
@@ -356,6 +370,13 @@ void FirstPersonCamera::UpdateInput(float dt) {
         crossbowAdsTarget_ = false;
         crossbowAdsBlend_ = 0.0f;
         crossbowFovKick_ = 0.0f;
+        recoilPendingPitch_ = 0.0f;
+        recoilPendingYaw_ = 0.0f;
+        recoilRecoverPitch_ = 0.0f;
+        recoilRecoverYaw_ = 0.0f;
+        holdingCrossbowForSway_ = false;
+        aimSwayPitch_ = 0.0f;
+        aimSwayYaw_ = 0.0f;
         GetFPAnimator().Reset();
         if (IsValidPtr(ch)) {
             // Sync Kenshi's floor, interior culling, and audio tracking to the newly controlled squadmate!
@@ -438,9 +459,10 @@ void FirstPersonCamera::UpdateInput(float dt) {
     if (!wantFreeCursor && input.IsWindowFocused()) {
         lastDx_ = dx;
         lastDy_ = dy;
-        // Precision FPS mouse sensitivity scaling proportional to live optical magnification (Iron Sights -> 4.5x Scope!)
-        float fovRatio = std::clamp(currentFovDeg_ / std::max(20.0f, cfg.fovDeg), 0.16f, 1.0f);
-        float effSens = cfg.mouseSensitivity * (1.0f - (1.0f - fovRatio) * crossbowAdsBlend_);
+        // True focal-length ADS mouse sensitivity scaling (exact 1:1 monitor-distance match across 1x..4.5x!)
+        float baseTan = std::tan(std::clamp(cfg.fovDeg, 35.0f, 120.0f) * 0.5f * DEG2RAD);
+        float currTan = std::tan(std::clamp(currentFovDeg_, 8.0f, 120.0f) * 0.5f * DEG2RAD);
+        float effSens = cfg.mouseSensitivity * std::clamp(currTan / std::max(0.05f, baseTan), 0.04f, 1.0f);
         yaw_ = WrapAngleRad(yaw_ - dx * effSens);
 
         // Kenshi's Ogre camera has a +Z local view axis (180 deg Y relative to centerNode),
@@ -449,7 +471,11 @@ void FirstPersonCamera::UpdateInput(float dt) {
         float ySign = cfg.invertY ? -1.0f : 1.0f;
         float minP = IsThirdPersonAction() ? -1.18f : -1.42f;
         float maxP = IsThirdPersonAction() ?  1.28f :  1.42f;
-        pitch_ = std::clamp(pitch_ + ySign * dy * effSens, minP, maxP);
+        float deltaPitch = ySign * dy * effSens;
+        pitch_ = std::clamp(pitch_ + deltaPitch, minP, maxP);
+        if (deltaPitch > 0.0f && recoilRecoverPitch_ < 0.0f) {
+            recoilRecoverPitch_ = std::min(0.0f, recoilRecoverPitch_ + deltaPitch);
+        }
 
         // Smooth Mouse Wheel Zoom: 1st-Person (0) <-> 3rd-Person Action Cam (14..thirdPersonMaxDist)!
         if (std::fabs(wheelNotches) > 1e-3f) {
@@ -478,6 +504,35 @@ void FirstPersonCamera::UpdateInput(float dt) {
     } else {
         lastDx_ = 0.0f;
         lastDy_ = 0.0f;
+    }
+
+    // Smooth damped crossbow recoil climb & gentle partial recovery
+    if (!kenshi.IsGamePaused()) {
+        float minP = IsThirdPersonAction() ? -1.18f : -1.42f;
+        float maxP = IsThirdPersonAction() ?  1.28f :  1.42f;
+        if (std::fabs(recoilPendingPitch_) > 1e-5f || std::fabs(recoilPendingYaw_) > 1e-5f) {
+            float climbAlpha = (dt > 1e-5f) ? std::clamp(1.0f - std::exp(-dt * 28.0f), 0.10f, 1.0f) : 0.35f;
+            float dp = recoilPendingPitch_ * climbAlpha;
+            float dyKick = recoilPendingYaw_ * climbAlpha;
+            recoilPendingPitch_ -= dp;
+            recoilPendingYaw_   -= dyKick;
+            if (std::fabs(recoilPendingPitch_) < 1e-5f) recoilPendingPitch_ = 0.0f;
+            if (std::fabs(recoilPendingYaw_)   < 1e-5f) recoilPendingYaw_   = 0.0f;
+            pitch_       = std::clamp(pitch_ + dp, minP, maxP);
+            smoothPitch_ = std::clamp(smoothPitch_ + dp * 0.65f, minP, maxP);
+            yaw_         = WrapAngleRad(yaw_ + dyKick);
+            smoothYaw_   = WrapAngleRad(smoothYaw_ + dyKick * 0.65f);
+        } else if (std::fabs(recoilRecoverPitch_) > 1e-5f || std::fabs(recoilRecoverYaw_) > 1e-5f) {
+            float recAlpha = (dt > 1e-5f) ? std::clamp(1.0f - std::exp(-dt * 5.5f), 0.0f, 1.0f) : 0.0f;
+            float rp = recoilRecoverPitch_ * recAlpha;
+            float ry = recoilRecoverYaw_   * recAlpha;
+            recoilRecoverPitch_ -= rp;
+            recoilRecoverYaw_   -= ry;
+            if (std::fabs(recoilRecoverPitch_) < 1e-5f) recoilRecoverPitch_ = 0.0f;
+            if (std::fabs(recoilRecoverYaw_)   < 1e-5f) recoilRecoverYaw_   = 0.0f;
+            pitch_ = std::clamp(pitch_ - rp, minP, maxP);
+            yaw_   = WrapAngleRad(yaw_ - ry);
+        }
     }
 
     // Always enforce 3P pitch bounds unconditionally whenever in 3rd-Person Action Cam
@@ -589,11 +644,11 @@ void FirstPersonCamera::ApplyToCamera(void* cameraClass) {
     Vec3 desiredEye{};
     Vec3 flatF = GetFlatForward();
     // Scale eye clearance organically with character height & torso bulk (1.0x unchanged on normal humans;
-    // clears tall skulls and broad chests WITHOUT over-separating shoulders from the camera!)
-    float hScale = std::clamp(charHeightScale_, 0.80f, 1.90f);
-    float bBulk  = std::clamp(charBodyBulk_, 0.85f, 2.15f);
-    float effEyeUp  = cfg.eyeUpOffset * std::clamp(1.0f + (hScale - 1.0f) * 0.35f, 0.88f, 1.30f);
-    float effEyeFwd = cfg.eyeForward  + std::clamp((bBulk - 1.0f) * 0.55f, 0.0f, 0.65f);
+    // supports tiny narrow Hivers down to 0.60x AND broad/bulky giants up to 2.25x cleanly!)
+    float hScale = std::clamp(charHeightScale_, 0.60f, 1.90f);
+    float bBulk  = std::clamp(charBodyBulk_, 0.60f, 2.15f);
+    float effEyeUp  = cfg.eyeUpOffset * std::clamp(1.0f + (hScale - 1.0f) * 0.35f, 0.78f, 1.30f);
+    float effEyeFwd = cfg.eyeForward  + std::clamp((bBulk - 1.0f) * 0.55f, -0.22f, 0.65f);
     float airExtraFwd = (1.15f + std::max(0.0f, bBulk - 1.0f) * 0.40f) * airCamClearance_;
     float airExtraUp  = (0.80f + std::max(0.0f, hScale - 1.0f) * 0.40f) * airCamClearance_;
     if (isDowned || isRestrained) {
@@ -718,9 +773,9 @@ void FirstPersonCamera::ApplyToCamera(void* cameraClass) {
 
     if (IsValidPtr(ogreCam)) {
         float sprintBoost = GetWasdMovement().GetSprintFactor() * cfg.sprintFovBoost;
-        float adsFov = std::clamp(cfg.fovDeg * crossbowAdsFovScale_, 10.5f, 75.0f);
+        float adsFov = std::clamp(cfg.fovDeg * crossbowAdsFovScale_, 8.5f, std::max(75.0f, cfg.fovDeg));
         float baseFov = cfg.fovDeg + (adsFov - cfg.fovDeg) * crossbowAdsBlend_;
-        float finalFov = std::clamp(baseFov + sprintBoost * (1.0f - crossbowAdsBlend_) + crossbowFovKick_, 10.5f, 125.0f);
+        float finalFov = std::clamp(baseFov + sprintBoost * (1.0f - crossbowAdsBlend_) + crossbowFovKick_, 8.5f, 125.0f);
         currentFovDeg_ = finalFov;
         ogre.CameraSetFOVy(ogreCam, finalFov * DEG2RAD);
         float effNearClip = std::clamp(cfg.nearClip, 0.05f, 3.0f) * (1.0f - t3p) + 1.25f * t3p;

@@ -9,6 +9,7 @@
 #include "rpg/fp_inventory.h"
 #include "rpg/fp_notifications.h"
 #include "rpg/weapon_mods.h"
+#include "rpg/dev_range.h"
 #include "rpg/quest_engine.h"
 #include "core/config.h"
 #include "core/log.h"
@@ -22,8 +23,191 @@
 
 namespace bfp {
 
+namespace {
+
+// Exact analytic ray-segment vs capsule surface-entry parameter t in [0, 1].
+// Shifts the quadratic origin to p0 = segA + dDir * s0 (within ~r of the capsule) with unit dDir
+// so there is ZERO float32 catastrophic cancellation even on 1500u+ long-range sniper rays!
+float ComputeRayCapsuleEntryT(const Vec3& segA, const Vec3& segB,
+                              const Vec3& capA, const Vec3& capB,
+                              float r, const SegmentHit& fallbackSh) {
+    Vec3 d = segB - segA;
+    float segLen = d.Length();
+    if (segLen <= 1e-4f) return fallbackSh.s;
+    Vec3 dDir = d / segLen;
+    float s0 = std::clamp(fallbackSh.s, 0.0f, 1.0f) * segLen;
+    Vec3 p0 = segA + dDir * s0;
+    float bestS = segLen + 1.0f;
+
+    auto acceptDs = [&](float ds) {
+        float s = s0 + ds;
+        if (s < 0.0f) return;
+        if (s <= segLen && s < bestS) bestS = s;
+    };
+    auto testSphere = [&](const Vec3& c) {
+        Vec3 oc = p0 - c;
+        float b = oc.Dot(dDir);
+        float cc = oc.LengthSq() - r * r;
+        float disc = b * b - cc;
+        if (disc >= 0.0f) {
+            float root = std::sqrt(disc);
+            float dsEnter = -b - root;
+            float dsExit  = -b + root;
+            if (s0 + dsExit >= 0.0f) {
+                acceptDs(std::max(-s0, dsEnter));
+            }
+        }
+    };
+    testSphere(capA);
+    testSphere(capB);
+
+    Vec3 ab = capB - capA;
+    float abLenSq = ab.LengthSq();
+    if (abLenSq > 1e-6f) {
+        Vec3 oa = p0 - capA;
+        float dDotAb  = dDir.Dot(ab);
+        float oaDotAb = oa.Dot(ab);
+        Vec3 dPerp  = dDir - ab * (dDotAb / abLenSq);
+        Vec3 oaPerp = oa   - ab * (oaDotAb / abLenSq);
+        float qa = dPerp.LengthSq();
+        if (qa > 1e-8f) {
+            float qb = oaPerp.Dot(dPerp);
+            float qc = oaPerp.LengthSq() - r * r;
+            float disc = qb * qb - qa * qc;
+            if (disc >= 0.0f) {
+                float root = std::sqrt(disc);
+                float dsEnter = (-qb - root) / qa;
+                float dsExit  = (-qb + root) / qa;
+                if (s0 + dsExit >= 0.0f) {
+                    float ds = std::max(-s0, dsEnter);
+                    float u = (oaDotAb + ds * dDotAb) / abLenSq;
+                    if (u >= 0.0f && u <= 1.0f) acceptDs(ds);
+                }
+            }
+        }
+    }
+
+    if (bestS <= segLen) return std::clamp(bestS / segLen, 0.0f, 1.0f);
+    float halfChord = std::sqrt(std::max(0.0f, r * r - fallbackSh.distSq));
+    return std::max(0.0f, fallbackSh.s - halfChord / segLen);
+}
+
+float ReadLimbEffectiveHp(void* hp) {
+    if (!IsValidPtr(hp)) return 0.0f;
+    float flesh = ReadField<float>(hp, Off::HPS_FLESH, 100.0f);
+    float stun  = ReadField<float>(hp, Off::HPS_FLESH_STUN, 0.0f);
+    float rig   = ReadField<float>(hp, 0x4C, 0.0f);
+    if (!std::isfinite(flesh)) flesh = 100.0f;
+    if (!std::isfinite(stun) || stun < 0.0f) stun = 0.0f;
+    if (!std::isfinite(rig) || rig < 0.0f) rig = 0.0f;
+    return flesh - stun + rig;
+}
+
+float ComputeRangedSkillFactor(void* ch) {
+    auto& kenshi = GetKenshi();
+    const auto& cfg = GetConfig();
+    float bows = kenshi.GetWeaponSkillLevel(ch, WSTYLE_CROSSBOW);
+    float prec = kenshi.GetCharacterSkill(ch, SKILL_PRECISION_SHOOTING);
+    float perc = kenshi.GetCharacterSkill(ch, SKILL_PERCEPTION);
+    if (cfg.debugSkillLevelOverride >= 0) {
+        float ov = std::clamp(static_cast<float>(cfg.debugSkillLevelOverride), 0.0f, 150.0f);
+        bows = ov;
+        prec = ov;
+        perc = ov;
+    }
+    return std::clamp((0.55f * bows + 0.30f * prec + 0.15f * perc) / 100.0f, 0.0f, 1.0f);
+}
+
+float ComputeArmInjuryFraction(void* ch) {
+    if (!IsValidPtr(ch)) return 0.0f;
+    auto& kenshi = GetKenshi();
+    auto armDmgFor = [&](LeftRightEnum side) -> float {
+        void* hp = kenshi.FindHealthPart(ch, PART_ARM, side, true);
+        if (!IsValidPtr(hp)) return 0.0f;
+        float rawMax = ReadField<float>(hp, Off::HPS_MAX_HEALTH, 100.0f);
+        float age    = ReadField<float>(hp, 0x58, 1.0f);
+        float hpMult = ReadField<float>(hp, 0x5C, 1.0f);
+        if (!std::isfinite(rawMax) || rawMax < 1.0f) rawMax = 100.0f;
+        if (!std::isfinite(age) || age <= 0.01f || age > 20.0f) age = 1.0f;
+        if (!std::isfinite(hpMult) || hpMult <= 0.01f || hpMult > 20.0f) hpMult = 1.0f;
+        float effMax = std::max(1.0f, rawMax * age * hpMult);
+        float effHp = std::clamp(ReadLimbEffectiveHp(hp), 0.0f, effMax);
+        return std::clamp(1.0f - (effHp / effMax), 0.0f, 1.0f);
+    };
+    return std::clamp(0.5f * (armDmgFor(SIDE_LEFT) + armDmgFor(SIDE_RIGHT)), 0.0f, 1.0f);
+}
+
+float NextSignedUnitRand(uint32_t& state) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    float u = static_cast<float>(state & 0xFFFFu) / 32767.5f;
+    return std::clamp(u - 1.0f, -1.0f, 1.0f);
+}
+
+} // namespace
+
 static ManualCombat g_combat;
 ManualCombat& GetManualCombat() { return g_combat; }
+
+void ManualCombat::TriggerHitMarker(bool headshot, float damage, const char* limbName) {
+    hitMarkerTimer_    = headshot ? 0.34f : 0.24f;
+    hitMarkerHeadshot_ = headshot;
+    hitMarkerDamage_   = std::isfinite(damage) ? std::max(0.0f, damage) : 0.0f;
+    hitMarkerLimb_     = (limbName && *limbName) ? limbName : "Body";
+}
+
+float ManualCombat::ComputeCrossbowBloomDeg(
+    void* ch,
+    const CrossbowModelProfile& xbowProfile,
+    const WeaponModStats& activeMods,
+    float adsBlend,
+    bool isMoving,
+    bool isSprinting,
+    bool isAirborne,
+    float recoilBloomDeg,
+    float armPenalty)
+{
+    const float sk = ComputeRangedSkillFactor(ch);
+
+    float baseSpreadDeg = 2.40f;
+    switch (xbowProfile.id) {
+        case XBOW_JUNKBOW:      baseSpreadDeg = 4.20f; break;
+        case XBOW_TOOTHPICK:    baseSpreadDeg = 2.80f; break;
+        case XBOW_SPRING_BAT:   baseSpreadDeg = 3.00f; break;
+        case XBOW_RANGER:       baseSpreadDeg = 2.40f; break;
+        case XBOW_OLDWORLD_MK1: baseSpreadDeg = 2.00f; break;
+        case XBOW_OLDWORLD_MK2: baseSpreadDeg = 1.50f; break;
+        case XBOW_EAGLES_CROSS: baseSpreadDeg = 1.15f; break;
+        default:                baseSpreadDeg = 2.40f; break;
+    }
+
+    // Skill multiplier smoothly scales from 1.35x at Lv 0 -> 0.18x at Lv 100
+    const float skillMult = 1.35f + (0.18f - 1.35f) * sk;
+    const float ads = std::clamp(adsBlend, 0.0f, 1.0f);
+    const float adsMult = 1.0f + (0.28f - 1.0f) * ads;
+    const float modSpread = std::isfinite(activeMods.spreadMult)
+        ? std::clamp(activeMods.spreadMult, 0.25f, 2.5f) : 1.0f;
+
+    // Sensible skill floor so even full sniper attachments still reward marksmanship skill
+    const float skillFloorDeg = (0.04f + 0.36f * (1.0f - sk)) * adsMult;
+    float spreadDeg = std::max(baseSpreadDeg * skillMult * adsMult * modSpread, skillFloorDeg);
+
+    // Dynamic penalties: walking, sprinting, airborne, injured arm, and live recoil bloom
+    if (isAirborne) {
+        spreadDeg += 4.20f;
+    } else if (isSprinting) {
+        spreadDeg += 2.80f;
+    } else if (isMoving) {
+        spreadDeg += 0.85f * (1.0f - 0.5f * sk);
+    }
+    spreadDeg += 1.50f * std::clamp(armPenalty, 0.0f, 1.0f);
+    if (std::isfinite(recoilBloomDeg) && recoilBloomDeg > 0.0f) {
+        spreadDeg += recoilBloomDeg;
+    }
+
+    return std::clamp(spreadDeg, 0.03f, 14.0f);
+}
 
 void ManualCombat::PushFeed(const std::string& msg, uint32_t rgba) {
     std::lock_guard<std::mutex> lock(feedMutex_);
@@ -285,10 +469,17 @@ AimedLimbInfo ManualCombat::RaycastAimedLimb(const std::vector<CharacterHitboxSe
     float zoomDist = cam.GetActualZoomDist();
     float minRayT  = std::max(0.0f, zoomDist - 4.0f);
     float maxRayT  = maxRange + zoomDist;
+    if (maxRayT <= 1e-4f) return best;
 
-    Vec3 dir = cam.GetForward();
+    Vec3 dir = cam.GetAimRayForward();
+    if (!dir.IsFinite() || dir.LengthSq() < 1e-4f) {
+        dir = cam.GetForward();
+    } else {
+        dir = dir.Normalized();
+    }
     Vec3 rayEnd = origin + dir * maxRayT;
-    float bestDist = maxRayT;
+    float bestEntryDist = maxRayT + 1.0f;
+    float bestDistSq = 1e12f;
 
     for (const auto& set : sets) {
         if (set.isFriendly || set.isDead) continue;
@@ -297,16 +488,23 @@ AimedLimbInfo ManualCombat::RaycastAimedLimb(const std::vector<CharacterHitboxSe
             SegmentHit sh = ClosestPointsSegmentSegment(origin, rayEnd, limb.capsule.a, limb.capsule.b);
             float hitRad = limb.capsule.radius * 1.15f;
             if (sh.distSq <= hitRad * hitRad) {
-                float d = (sh.pointOnSeg1 - origin).Length();
-                if (d >= minRayT && d < bestDist) {
-                    bestDist = d;
+                float axisDist = sh.s * maxRayT;
+                if (axisDist < minRayT) continue;
+                float tEntry = ComputeRayCapsuleEntryT(origin, rayEnd, limb.capsule.a, limb.capsule.b, hitRad, sh);
+                float entryDist = tEntry * maxRayT;
+                if (!best.valid || entryDist < bestEntryDist - 0.02f ||
+                    (std::fabs(entryDist - bestEntryDist) <= 0.02f && sh.distSq < bestDistSq)) {
+                    bestEntryDist = entryDist;
+                    bestDistSq = sh.distSq;
                     best.valid = true;
                     best.charName = !set.charName.empty() ? set.charName : "Target";
                     best.limbName = limb.name ? limb.name : "Limb";
+                    best.partType = limb.partType;
                     best.health = limb.health;
                     best.maxHealth = limb.maxHealth;
-                    best.distance = (sh.pointOnSeg1 - pivot).Length();
-                    best.hitWorldPos = sh.pointOnSeg1;
+                    Vec3 surfaceHit = origin + dir * entryDist;
+                    best.distance = (surfaceHit - pivot).Length();
+                    best.hitWorldPos = surfaceHit;
                     best.character = set.character;
                     best.healthPart = limb.healthPartPtr;
                 }
@@ -373,6 +571,9 @@ bool ManualCombat::ShouldBlockAutoCrossbowFire(void* shooter) const {
 }
 
 bool ManualCombat::BeginPhysicsHarpoonHit(void* victim, void* shooter, void* harpoon) {
+    pendingHarpoonImpact_ = {};
+    pendingBluntDamageMult_ = 1.0f;
+
     if (!GetConfig().customCombatEnabled || !IsValidPtr(victim) || !IsValidPtr(harpoon)) {
         return false;
     }
@@ -388,7 +589,8 @@ bool ManualCombat::BeginPhysicsHarpoonHit(void* victim, void* shooter, void* har
     if (!boltPos.IsFinite()) return false;
 
     // Convert Ogre floating-origin SceneNode coordinates -> Kenshi world coordinates!
-    // Verified: victimWorldPos - victimSceneNodePos == worldOriginOffset (e.g. (-50979, 0, +2932))!
+    // Apply originOff whenever shifted boltPos is strictly closer to victim world position
+    // (fixes <= 100u floating-origin shift mismatch!).
     void* vAnim = kenshi.GetAnimationClass(victim);
     void* vSn   = IsValidPtr(vAnim) ? ReadField<void*>(vAnim, 0xB0, nullptr) : nullptr;
     if (IsValidPtr(vSn)) {
@@ -396,7 +598,7 @@ bool ManualCombat::BeginPhysicsHarpoonHit(void* victim, void* shooter, void* har
         Vec3 vWorld = kenshi.GetCharacterPosition(victim);
         if (vSnPos.IsFinite() && vWorld.IsFinite()) {
             Vec3 originOff = vWorld - vSnPos;
-            if ((boltPos - vWorld).LengthSq() > 10000.0f && ((boltPos + originOff) - vWorld).LengthSq() < 10000.0f) {
+            if (((boltPos + originOff) - vWorld).LengthSq() < (boltPos - vWorld).LengthSq()) {
                 boltPos += originOff;
             }
         }
@@ -411,31 +613,43 @@ bool ManualCombat::BeginPhysicsHarpoonHit(void* victim, void* shooter, void* har
         boltDir = boltDir.Normalized();
     }
 
-    // Build victim's live 7-limb anatomical capsules and intersect the bolt's exact 3D impact trajectory!
+    // Build victim's live scaled, gap-free anatomical capsules and intersect the bolt's exact 3D trajectory!
     CharacterHitboxSet set;
     if (!BuildCharacterHitboxes(victim, shooter, set) || set.limbs.empty()) {
         return false;
     }
 
-    Vec3 segA = boltPos - boltDir * 5.0f;
-    Vec3 segB = boltPos + boltDir * 5.0f;
+    // Widen backward sweep (-36u .. +6u = 42u) to compensate Harpoon::update's 1-frame async
+    // double-translation overshoot on high-velocity Eagle's Cross / Oldworld MkII bolts!
+    constexpr float kBackSweep  = 36.0f;
+    constexpr float kFrontSweep = 6.0f;
+    constexpr float kSegLen     = kBackSweep + kFrontSweep;
+    Vec3 segA = boltPos - boltDir * kBackSweep;
+    Vec3 segB = boltPos + boltDir * kFrontSweep;
+
     const LimbCapsule* bestDirect = nullptr;
-    float bestDirectS = 2.0f;
+    float bestDirectEntryDist = kSegLen + 1.0f;
     float bestDirectDistSq = 1e12f;
+    Vec3  bestDirectImpactPos = boltPos;
+
     const LimbCapsule* bestNearest = nullptr;
     float bestNearestDistSq = 1e12f;
+    Vec3  bestNearestImpactPos = boltPos;
 
     for (const auto& limb : set.limbs) {
         if (!IsValidPtr(limb.healthPartPtr) || limb.severed) continue;
         SegmentHit sh = ClosestPointsSegmentSegment(segA, segB, limb.capsule.a, limb.capsule.b);
         float hitRad = limb.capsule.radius * 1.15f;
-        // Prefer earliest impact along the bolt trajectory (smallest sh.s), breaking ties by closeness to capsule axis
+        // Exact analytic capsule surface-entry priority: smallest entryDist ALWAYS wins (consistent 0.02u tie eps!)
         if (sh.distSq <= hitRad * hitRad) {
-            if (!bestDirect || sh.s < bestDirectS - 1e-4f ||
-                (std::fabs(sh.s - bestDirectS) <= 1e-4f && sh.distSq < bestDirectDistSq)) {
-                bestDirectS = sh.s;
+            float tEntry = ComputeRayCapsuleEntryT(segA, segB, limb.capsule.a, limb.capsule.b, hitRad, sh);
+            float entryDist = tEntry * kSegLen;
+            if (!bestDirect || entryDist < bestDirectEntryDist - 0.02f ||
+                (std::fabs(entryDist - bestDirectEntryDist) <= 0.02f && sh.distSq < bestDirectDistSq)) {
+                bestDirectEntryDist = entryDist;
                 bestDirectDistSq = sh.distSq;
                 bestDirect = &limb;
+                bestDirectImpactPos = segA + boltDir * entryDist;
             }
         }
         // Fallback: closest limb capsule to exact impact point (handles grazing Havok capsule hits cleanly!)
@@ -443,11 +657,32 @@ bool ManualCombat::BeginPhysicsHarpoonHit(void* victim, void* shooter, void* har
         if (ptHit.distSq < bestNearestDistSq) {
             bestNearestDistSq = ptHit.distSq;
             bestNearest = &limb;
+            bestNearestImpactPos = ptHit.pointOnSeg2;
         }
     }
 
     const LimbCapsule* chosen = bestDirect ? bestDirect : bestNearest;
     if (!chosen || !IsValidPtr(chosen->healthPartPtr)) return false;
+    Vec3 impactPos = bestDirect ? bestDirectImpactPos : bestNearestImpactPos;
+
+    // Match the firing bolt from our 16-shot ring buffer (immune to squad switches & multi-shot rapid fire!)
+    FiredBoltContext* matchedBolt = nullptr;
+    float bestBoltScore = 1e12f;
+    for (size_t i = 0; i < kRecentBoltCapacity; ++i) {
+        auto& b = recentBolts_[i];
+        if (!b.valid || b.shooter != shooter) continue;
+        Vec3 rel = boltPos - b.muzzlePos;
+        float along = rel.Dot(b.shotDir);
+        if (along < -8.0f) continue;
+        Vec3 closestOnRay = b.muzzlePos + b.shotDir * std::max(0.0f, along);
+        float perpDist = (boltPos - closestOnRay).Length();
+        float targetBonus = (b.expectedTarget == victim) ? -6.0f : 0.0f;
+        float score = perpDist + b.ageSec * 2.5f + targetBonus;
+        if (score < bestBoltScore) {
+            bestBoltScore = score;
+            matchedBolt = &b;
+        }
+    }
 
     auto& ctx = kenshi.GetCustomHitContext();
     ctx.active        = true;
@@ -457,17 +692,35 @@ bool ManualCombat::BeginPhysicsHarpoonHit(void* victim, void* shooter, void* har
     ctx.damageMult    = 1.0f;
     ctx.bleedMult     = 1.0f;
     ctx.apBonus       = 0.0f;
+    pendingBluntDamageMult_ = 1.0f;
 
-    if (IsValidPtr(shooter) && shooter == kenshi.GetControlledCharacter()) {
-        WeaponModStats rMods = hasFiredCrossbowMods_
-            ? lastFiredCrossbowMods_
+    bool isPlayerShot = IsValidPtr(shooter) &&
+                        (shooter == kenshi.GetControlledCharacter() || matchedBolt != nullptr);
+    if (isPlayerShot) {
+        WeaponModStats rMods = matchedBolt
+            ? matchedBolt->mods
             : GetWeaponMods().GetActiveWeaponStats();
-        ctx.damageMult = rMods.cutDamageMult;
-        ctx.bleedMult  = rMods.bleedMult;
-        ctx.apBonus    = rMods.armourPenBonus;
-        ctx.forcedForce = boltDir * (18.0f * rMods.severForceMult);
+        if (matchedBolt) {
+            matchedBolt->valid = false;
+        }
+        ctx.damageMult          = rMods.cutDamageMult;
+        pendingBluntDamageMult_ = rMods.bluntDamageMult;
+        ctx.bleedMult           = rMods.bleedMult;
+        ctx.apBonus             = rMods.armourPenBonus;
+        ctx.forcedForce         = boltDir * (18.0f * rMods.severForceMult);
+
         const char* vName = !set.charName.empty() ? set.charName.c_str() : "Target";
         const char* lName = chosen->name ? chosen->name : "Body";
+        pendingHarpoonImpact_.active         = true;
+        pendingHarpoonImpact_.isPlayerShot   = true;
+        pendingHarpoonImpact_.victim         = victim;
+        pendingHarpoonImpact_.struckPart     = chosen->healthPartPtr;
+        pendingHarpoonImpact_.partType       = chosen->partType;
+        pendingHarpoonImpact_.victimName     = vName;
+        pendingHarpoonImpact_.limbName       = lName;
+        pendingHarpoonImpact_.impactWorldPos = impactPos;
+        pendingHarpoonImpact_.preHitLimbHp   = ReadLimbEffectiveHp(chosen->healthPartPtr);
+
         char buf[144];
         if (chosen->partType == PART_HEAD) {
             std::snprintf(buf, sizeof(buf), "HEADSHOT! %s [%s]", vName, lName);
@@ -476,10 +729,37 @@ bool ManualCombat::BeginPhysicsHarpoonHit(void* victim, void* shooter, void* har
             std::snprintf(buf, sizeof(buf), "BOLT HIT %s [%s]", vName, lName);
             PushFeed(buf, 0xFF66FFAA);
         }
-        LogInfo("[CROSSBOW-HIT] Physics limb hit: victim=\"%s\" limb=\"%s\" direct=%d boltPos=(%.1f,%.1f,%.1f)",
-                vName, lName, bestDirect ? 1 : 0, boltPos.x, boltPos.y, boltPos.z);
+        LogInfo("[CROSSBOW-HIT] Physics limb hit: victim=\"%s\" limb=\"%s\" direct=%d entryT=%.3f boltPos=(%.1f,%.1f,%.1f)",
+                vName, lName, bestDirect ? 1 : 0, bestDirect ? (bestDirectEntryDist / kSegLen) : -1.0f,
+                boltPos.x, boltPos.y, boltPos.z);
     }
     return true;
+}
+
+void ManualCombat::EndPhysicsHarpoonHit(void* victim, void* /*shooter*/, bool engineHitResult, float rawAppliedDamage) {
+    pendingBluntDamageMult_ = 1.0f;
+    if (!pendingHarpoonImpact_.active || pendingHarpoonImpact_.victim != victim) {
+        pendingHarpoonImpact_ = {};
+        return;
+    }
+
+    const auto imp = pendingHarpoonImpact_;
+    pendingHarpoonImpact_ = {};
+
+    if (!imp.isPlayerShot) return;
+
+    float postHp = ReadLimbEffectiveHp(imp.struckPart);
+    float hpDrop = std::max(0.0f, imp.preHitLimbHp - postHp);
+    float dealt  = (hpDrop > 0.05f) ? hpDrop : std::max(0.0f, rawAppliedDamage);
+    if (engineHitResult || dealt > 0.05f) {
+        TriggerHitMarker(imp.partType == PART_HEAD, dealt, imp.limbName.c_str());
+        GetDevRange().RecordShotImpact(
+            victim,
+            static_cast<int>(imp.partType),
+            imp.limbName.c_str(),
+            imp.impactWorldPos,
+            dealt);
+    }
 }
 
 void ManualCombat::ResetOnWorldUnload() {
@@ -525,8 +805,18 @@ void ManualCombat::ResetOnWorldUnload() {
     crossbowReloadFrac_ = 0.0f;
     crossbowFireCooldown_ = 0.0f;
     crossbowMsgCooldown_ = 0.0f;
-    lastFiredCrossbowMods_ = {};
-    hasFiredCrossbowMods_ = false;
+    recoilBloomDeg_ = 0.0f;
+    currentCrossbowBloomRad_ = 0.0f;
+    currentAimSwayPitchRad_ = 0.0f;
+    currentAimSwayYawRad_ = 0.0f;
+    for (auto& b : recentBolts_) b = {};
+    recentBoltHead_ = 0;
+    pendingHarpoonImpact_ = {};
+    pendingBluntDamageMult_ = 1.0f;
+    hitMarkerTimer_ = 0.0f;
+    hitMarkerHeadshot_ = false;
+    hitMarkerDamage_ = 0.0f;
+    hitMarkerLimb_.clear();
     stickyTargetChar_ = nullptr;
     stickyTargetGraceSec_ = 0.0f;
     stickyAimedLimbIdx_ = -1;
@@ -653,7 +943,7 @@ void ManualCombat::SwitchWeaponSlot(void* ch) {
     }
 }
 
-bool ManualCombat::OnVanillaMeleeHit(void* victim, CutDirection dir, KenshiDamages* dmg, void* attacker, int& outHitMaterial) {
+bool ManualCombat::OnVanillaMeleeHit(void* victim, CutDirection /*dir*/, KenshiDamages* dmg, void* attacker, int& outHitMaterial) {
     auto& cfg = GetConfig();
     if (!cfg.customCombatEnabled || !GetFPCamera().IsEnabled()) return false;
 
@@ -852,6 +1142,12 @@ void ManualCombat::Update(float dt) {
     if (stumbleFlashTimer_ > 0.0f)    stumbleFlashTimer_    = std::max(0.0f, stumbleFlashTimer_ - dt);
     if (crossbowFireCooldown_ > 0.0f) crossbowFireCooldown_ = std::max(0.0f, crossbowFireCooldown_ - scaledDt);
     if (crossbowMsgCooldown_ > 0.0f)  crossbowMsgCooldown_  = std::max(0.0f, crossbowMsgCooldown_ - dt);
+    if (hitMarkerTimer_ > 0.0f)       hitMarkerTimer_       = std::max(0.0f, hitMarkerTimer_ - dt);
+    for (auto& b : recentBolts_) {
+        if (!b.valid) continue;
+        b.ageSec += scaledDt;
+        if (b.ageSec > 8.0f) b.valid = false;
+    }
 
     bool playerDowned    = kenshi.IsCharacterUnconsciousOrDead(player) || kenshi.IsCharacterRagdolled(player);
     bool playerStumbling = !playerDowned && kenshi.IsCharacterStumbling(player);
@@ -895,8 +1191,42 @@ void ManualCombat::Update(float dt) {
     WeaponModStats activeMods = GetWeaponMods().GetActiveWeaponStats();
     parryWindowLimit_ = cfg.parryWindowSec * activeMods.parryWindowMult;
     const CrossbowModelProfile& xbowProfile = GetCrossbowProfile(liveWi.crossbowModel);
+
+    // Live locomotion speed, ranged skill factor, recoil bloom decay, & camera aim sway
+    const int speedMode = GetWasdMovement().GetSpeedMode();
+    const float locoSpeed = GetWasdMovement().IsSprinting() ? 1.0f
+                          : (speedMode == 0 ? 0.35f : (speedMode == 1 ? 0.60f : 0.82f));
+    const float rangedSk = ComputeRangedSkillFactor(player);
+    if (scaledDt > 0.0f && recoilBloomDeg_ > 0.0f) {
+        recoilBloomDeg_ *= std::exp(-(2.8f + 2.2f * rangedSk) * scaledDt);
+        if (recoilBloomDeg_ < 0.005f) recoilBloomDeg_ = 0.0f;
+    }
+    const float swayMoveFactor = GetWasdMovement().IsAirborne() ? 1.25f
+                               : (GetWasdMovement().IsMoving() ? locoSpeed : 0.0f);
+    if (!paused) {
+        cam.UpdateAimSway(scaledDt > 0.0f ? scaledDt : dt,
+                          activeMods.swayMult,
+                          rangedSk,
+                          swayMoveFactor,
+                          cam.GetCrossbowAdsBlend(),
+                          holdingCrossbow);
+    }
+    cam.GetAimSwayAngles(currentAimSwayPitchRad_, currentAimSwayYawRad_);
+
+    float currentCrossbowBloomDeg = 0.0f;
+    if (holdingCrossbow) {
+        const float armPenalty = ComputeArmInjuryFraction(player);
+        currentCrossbowBloomDeg = ComputeCrossbowBloomDeg(
+            player, xbowProfile, activeMods, cam.GetCrossbowAdsBlend(),
+            GetWasdMovement().IsMoving(), GetWasdMovement().IsSprinting(),
+            GetWasdMovement().IsAirborne(), recoilBloomDeg_, armPenalty);
+        currentCrossbowBloomRad_ = currentCrossbowBloomDeg * DEG2RAD;
+    } else {
+        currentCrossbowBloomRad_ = 0.0f;
+    }
+
     Vec3 playerPos = kenshi.GetCharacterPosition(player);
-    float queryRange = holdingCrossbow ? std::max(cfg.hitboxDrawRange, 360.0f) : cfg.hitboxDrawRange;
+    float queryRange = holdingCrossbow ? std::max(cfg.hitboxDrawRange, 1500.0f) : cfg.hitboxDrawRange;
     auto nearby = kenshi.GetNearbyCharacters(playerPos, queryRange, player);
     std::vector<CharacterHitboxSet> hitboxSets;
     hitboxSets.reserve(nearby.size());
@@ -906,13 +1236,16 @@ void ManualCombat::Update(float dt) {
             hitboxSets.push_back(std::move(set));
         }
     }
-    AimedLimbInfo aimedLimb = RaycastAimedLimb(hitboxSets, holdingCrossbow ? 420.0f : 160.0f);
+    AimedLimbInfo aimedLimb = RaycastAimedLimb(hitboxSets, holdingCrossbow ? 1500.0f : 160.0f);
 
-    // --- Unified Non-Flashing On-Target All-Limbs Card (with 0.40s hysteresis & body-cone fallback!) ---
-    auto mapLimbToSlot = [](PartTypeEnum pt, LeftRightEnum side, int& torsoCount) -> int {
+    // --- Unified Non-Flashing On-Target All-Limbs Card (with 0.45s hysteresis & body-cone fallback!) ---
+    auto mapLimbToSlot = [](PartTypeEnum pt, LeftRightEnum side, const char* limbName, int& torsoCount) -> int {
         switch (pt) {
             case PART_HEAD:  return 0;
-            case PART_TORSO: return (torsoCount++ == 0) ? 1 : 2;
+            case PART_TORSO:
+                if (limbName && std::strstr(limbName, "Stomach") != nullptr) return 2;
+                if (limbName && std::strstr(limbName, "Chest") != nullptr)   return 1;
+                return (torsoCount++ == 0) ? 1 : 2;
             case PART_ARM:   return (side == SIDE_LEFT) ? 3 : 4;
             case PART_LEG:   return (side == SIDE_LEFT) ? 5 : 6;
             default:         return -1;
@@ -930,7 +1263,7 @@ void ManualCombat::Update(float dt) {
                 cardDist = aimedLimb.distance;
                 int tSeen = 0;
                 for (const auto& lm : s.limbs) {
-                    int slot = mapLimbToSlot(lm.partType, lm.side, tSeen);
+                    int slot = mapLimbToSlot(lm.partType, lm.side, lm.name, tSeen);
                     if (slot >= 0 && lm.healthPartPtr == aimedLimb.healthPart) {
                         cardAimedLimbIdx = slot;
                         break;
@@ -942,17 +1275,19 @@ void ManualCombat::Update(float dt) {
     } else if (cam.IsEnabled()) {
         // Generous torso bounding-capsule check so micro-movements in limb gaps NEVER blink the card!
         Vec3 rayOrigin = cam.GetEyePosition();
-        Vec3 rayDir    = cam.GetForward();
+        Vec3 rayDir    = cam.GetAimRayForward();
+        if (!rayDir.IsFinite() || rayDir.LengthSq() < 1e-4f) rayDir = cam.GetForward();
         Vec3 pivot     = cam.GetPivotPosition();
         if (!pivot.IsFinite()) pivot = rayOrigin;
         float zoomDist = cam.GetActualZoomDist();
-        float maxRange = holdingCrossbow ? 420.0f : 160.0f;
+        float maxRange = holdingCrossbow ? 1500.0f : 160.0f;
         Vec3 rayEnd    = rayOrigin + rayDir * (maxRange + zoomDist);
         float bestD    = maxRange + zoomDist;
         for (const auto& s : hitboxSets) {
             if (s.isFriendly || s.isDead) continue;
-            Vec3 bodyA = s.rootPos + Vec3{0.0f, 2.0f, 0.0f};
-            Vec3 bodyB = s.rootPos + Vec3{0.0f, 18.5f, 0.0f};
+            float sc = std::clamp(s.charScale, 0.55f, 3.0f);
+            Vec3 bodyA = s.rootPos + Vec3{0.0f, 2.0f * sc, 0.0f};
+            Vec3 bodyB = s.rootPos + Vec3{0.0f, 18.5f * sc, 0.0f};
             if (s.isDown && !s.limbs.empty()) {
                 Vec3 minP{}, maxP{};
                 bool hasAny = false;
@@ -992,8 +1327,9 @@ void ManualCombat::Update(float dt) {
                     bodyB = maxP;
                 }
             }
+            float coneRad = 4.8f * sc;
             SegmentHit sh = ClosestPointsSegmentSegment(rayOrigin, rayEnd, bodyA, bodyB);
-            if (sh.distSq <= 4.8f * 4.8f) {
+            if (sh.distSq <= coneRad * coneRad) {
                 float d = (sh.pointOnSeg1 - rayOrigin).Length();
                 if (d >= std::max(0.0f, zoomDist - 4.0f) && d < bestD) {
                     bestD = d;
@@ -1057,7 +1393,7 @@ void ManualCombat::Update(float dt) {
             if (lm.partType == PART_HEAD && lm.capsule.b.IsFinite()) {
                 headAnchor = lm.capsule.b + Vec3{0.0f, 3.6f, 0.0f};
             }
-            int slot = mapLimbToSlot(lm.partType, lm.side, tSeen);
+            int slot = mapLimbToSlot(lm.partType, lm.side, lm.name, tSeen);
             if (slot < 0 || slot >= TargetCardInfo::kLimbSlots) continue;
             auto& dst = targetCard.limbs[slot];
             dst.present = true;
@@ -1129,7 +1465,12 @@ void ManualCombat::Update(float dt) {
         parryAttemptActive_ = false;
         justParried_ = false;
         blockHoldTime_ = 0.0f;
-        cam.SetCrossbowAdsParams(xbowProfile.adsFovScale * activeMods.adsFovMult, activeMods.adsSpeedMult);
+        float adsScale = xbowProfile.adsFovScale * activeMods.adsFovMult;
+        if (activeMods.targetOpticZoom > 1.01f) {
+            float baseFovRad = std::clamp(cfg.fovDeg, 55.0f, 115.0f) * DEG2RAD;
+            adsScale = (2.0f * std::atan(std::tan(baseFovRad * 0.5f) / activeMods.targetOpticZoom)) / baseFovRad;
+        }
+        cam.SetCrossbowAdsParams(adsScale, activeMods.adsSpeedMult);
         cam.SetCrossbowAdsTarget(wantAds);
         if (wantAds) {
             kenshi.FaceDirection(player, cam.GetFlatForward());
@@ -1197,12 +1538,17 @@ void ManualCombat::Update(float dt) {
         CancelPendingChargeAndBuffer();
         if (combatInputAllowed && input.WasMouseLeftPressed() && crossbowFireCooldown_ <= 0.0f) {
             if (crossbowLoaded_) {
-                bool isAdsNow = blocking_ || (cam.GetCrossbowAdsBlend() > 0.35f);
+                const float adsBlend = std::clamp(cam.GetCrossbowAdsBlend(), 0.0f, 1.0f);
+                const bool isAdsNow  = blocking_ || (adsBlend > 0.35f);
                 kenshi.FaceDirection(player, cam.GetFlatForward());
                 Vec3 eye   = cam.GetEyePosition();
-                Vec3 fwd   = cam.GetForward();
+                Vec3 fwd   = cam.GetAimRayForward();
+                if (!fwd.IsFinite() || fwd.LengthSq() < 1e-4f) fwd = cam.GetForward();
+                else fwd = fwd.Normalized();
                 Vec3 right = cam.GetRight();
-                Vec3 up    = right.Cross(fwd).Normalized();
+                Vec3 rOrth = (right - fwd * right.Dot(fwd)).Normalized();
+                if (!rOrth.IsFinite() || rOrth.LengthSq() < 0.1f) rOrth = right.Normalized();
+                Vec3 up    = rOrth.Cross(fwd).Normalized();
                 if (up.y < 0.0f) up = -up;
 
                 Vec3 aimPos{};
@@ -1211,45 +1557,97 @@ void ManualCombat::Update(float dt) {
                     aimPos = aimedLimb.hitWorldPos;
                     targetChar = aimedLimb.character;
                 } else {
-                    // Start world raycast strictly past the player's own body in 3P so bolts always fly forward!
-                    float startOff = cam.GetActualZoomDist() + 5.0f;
+                    // Start world raycast cleanly past eye/player body (1.5u in 1P, zoomDist+1.5u in 3P)
+                    // without skipping near cover, converging at 30m (300u) if aiming into open sky!
+                    const bool usingFp = cam.IsUsingFirstPersonView();
+                    const float startOff = usingFp ? 1.5f : (cam.GetActualZoomDist() + 1.5f);
                     Vec3 rayOrigin = eye + fwd * startOff;
                     Vec3 worldHit{};
                     if (kenshi.RaycastWorld(rayOrigin, fwd, worldHit, 0xFFE04u)) {
-                        aimPos = worldHit;
+                        float hitDist = (worldHit - eye).Dot(fwd);
+                        if (hitDist > startOff * 0.5f && hitDist <= 1500.0f) {
+                            aimPos = worldHit;
+                        } else {
+                            aimPos = eye + fwd * 300.0f;
+                        }
                     } else {
-                        aimPos = eye + fwd * 360.0f;
+                        aimPos = eye + fwd * 300.0f;
                     }
                 }
 
-                // Compute exact per-gun real-world barrel tip so 3D bolts streak straight out of ANY crossbow!
+                // Compute parallax-free, point-blank-safe muzzle world position smoothly blended by adsBlend!
+                const float targetDist = (aimPos - eye).Length();
+                const float clampedMuzzleFwd = std::max(1.2f, std::min(targetDist * 0.42f, xbowProfile.muzzleFwdOffset));
                 Vec3 muzzlePos{};
                 if (cam.IsUsingFirstPersonView()) {
-                    muzzlePos = eye + fwd * xbowProfile.muzzleFwdOffset
-                              + right * (isAdsNow ? 0.0f : xbowProfile.muzzleRightOffset)
-                              - up    * (isAdsNow ? 0.18f : xbowProfile.muzzleDownOffset);
+                    const float latOff  = xbowProfile.muzzleRightOffset * (1.0f - adsBlend);
+                    const float downOff = xbowProfile.muzzleDownOffset + (0.18f - xbowProfile.muzzleDownOffset) * adsBlend;
+                    const float pbScale = std::clamp((targetDist - 2.0f) / 8.0f, 0.0f, 1.0f);
+                    muzzlePos = eye + fwd * clampedMuzzleFwd
+                              + rOrth * (latOff * pbScale)
+                              - up    * downOff;
                 } else {
                     Vec3 rHandPos{};
-                    if (kenshi.GetBoneWorldPosition(player, "Bip01 R Hand", rHandPos)) {
-                        muzzlePos = rHandPos + fwd * xbowProfile.muzzleFwdOffset;
+                    if (kenshi.GetBoneWorldPosition(player, "Bip01 R Hand", rHandPos) && rHandPos.IsFinite()) {
+                        float handDist = (aimPos - rHandPos).Length();
+                        float handFwd  = std::max(1.2f, std::min(handDist * 0.42f, xbowProfile.muzzleFwdOffset));
+                        muzzlePos = rHandPos + fwd * handFwd;
                     } else {
-                        muzzlePos = cam.GetPivotPosition() + fwd * (xbowProfile.muzzleFwdOffset + 0.8f) - up * 1.0f;
+                        Vec3 pivot = cam.GetPivotPosition();
+                        if (!pivot.IsFinite()) pivot = eye;
+                        float tpDist = (aimPos - pivot).Length();
+                        float tpFwd  = std::max(1.2f, std::min(tpDist * 0.42f, xbowProfile.muzzleFwdOffset));
+                        muzzlePos = pivot + fwd * tpFwd - up * 1.0f;
                     }
                 }
 
                 allowNextCrossbowFire_ = true;
                 bool firedOk = kenshi.FireCrossbowAt(
-                    player, liveWi.gunPtr, targetChar, muzzlePos, aimPos, isAdsNow, activeMods.spreadMult);
+                    player, liveWi.gunPtr, targetChar, muzzlePos, aimPos,
+                    isAdsNow, activeMods.spreadMult,
+                    currentCrossbowBloomDeg, activeMods.projectileSpeedMult, activeMods.rangeMult);
                 allowNextCrossbowFire_ = false;
                 if (firedOk) {
-                    lastFiredCrossbowMods_ = activeMods;
-                    hasFiredCrossbowMods_ = true;
+                    // Enqueue per-shot FiredBoltContext into 16-slot ring buffer (immune to squad switches / rapid fire!)
+                    FiredBoltContext& slot = recentBolts_[recentBoltHead_];
+                    recentBoltHead_ = (recentBoltHead_ + 1) % kRecentBoltCapacity;
+                    slot.valid          = true;
+                    slot.shooter        = player;
+                    slot.expectedTarget = targetChar;
+                    slot.muzzlePos      = muzzlePos;
+                    slot.aimWorldPos    = aimPos;
+                    Vec3 sDir           = (aimPos - muzzlePos).Normalized();
+                    slot.shotDir        = (sDir.LengthSq() > 1e-4f) ? sDir : fwd;
+                    slot.mods           = activeMods;
+                    slot.ageSec         = 0.0f;
+
                     crossbowLoaded_ = false;
                     crossbowFireCooldown_ = 0.25f;
                     GetWasdMovement().TriggerCombatFaceTurn(0.45f);
+
+                    // Physical camera recoil climb + FOV kick + recoil bloom kick
+                    const float pitchKickRad = xbowProfile.recoilPitchUp * (isAdsNow ? 0.26f : 0.18f) * activeMods.recoilMult;
+                    const float yawKickRad   = NextSignedUnitRand(recoilRngState_) * pitchKickRad * 0.28f;
+                    cam.ApplyRecoilKick(pitchKickRad, yawKickRad);
                     float fovKick = xbowProfile.recoilKickDeg * (isAdsNow ? 1.0f : 0.65f) * activeMods.recoilMult;
                     cam.TriggerCrossbowFovKick(fovKick);
+                    const float bloomKick = (0.45f + 0.18f * xbowProfile.recoilKickDeg) * activeMods.recoilMult * (isAdsNow ? 0.65f : 1.0f);
+                    recoilBloomDeg_ = std::min(6.0f, recoilBloomDeg_ + bloomKick);
+
                     GetFPAnimator().TriggerCrossbowFire(liveWi.crossbowModel, activeMods.recoilMult);
+
+                    // Record POA-vs-POI ballistic telemetry in DevRangeController
+                    const float targetDistM = (aimedLimb.valid ? aimedLimb.distance : targetDist) * 0.1f;
+                    GetDevRange().RecordShotFired(
+                        muzzlePos, aimPos, eye, fwd, rOrth, up,
+                        aimedLimb.valid ? aimedLimb.character : nullptr,
+                        aimedLimb.valid ? static_cast<int>(aimedLimb.partType) : -1,
+                        activeWeaponKey.c_str(),
+                        activeMods.opticName,
+                        isAdsNow,
+                        currentCrossbowBloomDeg,
+                        targetDistM);
+
                     if (aimedLimb.valid) {
                         char buf[128];
                         std::snprintf(buf, sizeof(buf), "BOLT FIRED -> %s [%s]",
@@ -1413,7 +1811,8 @@ void ManualCombat::Update(float dt) {
             activeMods.swayMult,
             enclosedScope,
             heavyChargeFrac_,
-            kenshi.GetPlayerHealMode());
+            kenshi.GetPlayerHealMode(),
+            locoSpeed);
     }
 
     // --- Sync Active Hit Window Directly With Animated FP Viewmodel (Supporting True 2-Hit Multi-Impact Specials!) ---
@@ -1509,6 +1908,7 @@ void ManualCombat::Update(float dt) {
                 h.victimChar, h.healthPartPtr, player, dmg, currentCutDir_, severForce, true);
 
             if (applied) {
+                TriggerHitMarker(h.partType == PART_HEAD, dmg.cut + dmg.blunt + dmg.pierce, h.limbName);
                 GetQuestEngine().OnCombatHit(
                     h.victimChar, player, dmg.cut + dmg.blunt + dmg.pierce,
                     kenshi.IsCharacterDead(h.victimChar),
@@ -1561,7 +1961,7 @@ void ManualCombat::Update(float dt) {
             snap.camFwd = cFwd.Normalized();
             snap.camRight = cRight.Normalized();
             snap.camUp = cUp.Normalized();
-            snap.camFovYRad = std::clamp(cam.GetCurrentFovDeg(), 10.5f, 125.0f) * DEG2RAD;
+            snap.camFovYRad = std::clamp(cam.GetCurrentFovDeg(), 8.5f, 125.0f) * DEG2RAD;
             snap.camBasisValid = true;
         }
     } else if (IsValidPtr(ogreCam)) {
@@ -1613,6 +2013,14 @@ void ManualCombat::Update(float dt) {
     snap.crossbowHasAmmo = crossbowHasAmmo_;
     snap.crossbowReloadFrac = crossbowReloadFrac_;
     snap.crossbowAdsBlend = cam.GetCrossbowAdsBlend();
+    snap.crossbowBloomRad = currentCrossbowBloomRad_;
+    snap.aimSwayPitchRad = currentAimSwayPitchRad_;
+    snap.aimSwayYawRad = currentAimSwayYawRad_;
+    snap.camFovDeg = std::clamp(cam.GetCurrentFovDeg(), 8.5f, 125.0f);
+    snap.hitMarkerTimer = hitMarkerTimer_;
+    snap.hitMarkerHeadshot = hitMarkerHeadshot_;
+    snap.hitMarkerDamage = hitMarkerDamage_;
+    snap.hitMarkerLimb = hitMarkerLimb_;
     snap.heavyChargeFrac = heavyChargeFrac_;
     snap.heavyChargeReady = lmbHoldActive_ && (lmbHoldSec_ >= 0.22f);
     if (!snap.crossbowEquipped && (swingInProgress_ || meleeComboResetTimer_ > 0.0f) && !activeMoveName_.empty()) {
