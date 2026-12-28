@@ -823,6 +823,8 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
     // Pitch-aware shoulder-safe melee pivot: when looking steeply down (+pitch) or up (-pitch),
     // gently pull the melee hand anchor toward the shoulder line so arms NEVER collapse into the
     // shoulder when looking down (+70 deg) or hyper-extend when looking up (-70 deg)!
+    // Also normalize excess eye-above-shoulder height on extra-tall/long-necked giants so weapons
+    // sit at natural chest height instead of floating up by the chin!
     Vec3 meleeAnchorSkel = anchorSkel;
     if (!isCrossbow) {
         float camP = std::clamp(cam.GetPitch(), -1.35f, 1.35f);
@@ -830,6 +832,14 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
         float upLook   = std::max(0.0f, std::sin(-camP));
         meleeAnchorSkel += Vec3{0.0f, -1.35f * downLook * invScale - 0.85f * upLook * invScale, 0.0f}
                         +  fOrth * (1.25f * downLook * invScale - 0.65f * upLook * invScale);
+        if (usingFpView && IsValidPtr(bones_.rUpperArm)) {
+            float shY = ogre.OldNodeGetDerivedPosition(bones_.rUpperArm).y;
+            float eyeAboveSh = (anchorSkel.y - shY) * charScale;
+            if (std::isfinite(eyeAboveSh) && eyeAboveSh > 4.25f) {
+                float excessY = std::clamp(eyeAboveSh - 4.25f, 0.0f, 3.0f);
+                meleeAnchorSkel.y -= excessY * 0.70f * invScale;
+            }
+        }
     }
     auto viewToSkelPos = [&](const Vec3& vp) {
         const Vec3& baseA = isCrossbow ? anchorSkel : meleeAnchorSkel;
@@ -965,11 +975,11 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
 
             float dropNeeded = 0.0f;
             float backNeeded = 0.0f;
-            // Gentle, bounded bulk clearance (capped at 1.38x so giant shoulders NEVER drop out of
-            // arm/weapon grip reach while still keeping massive pecs cleanly behind the eye plane!)
-            const float bulkTuck = std::clamp(bodyBulk, 1.0f, 1.38f);
-            const float minNeckBelowEye   = (2.45f * bulkTuck + 0.90f * airChestTuckBlend_) * invScale;
-            const float minSpine2BelowEye = (3.45f * bulkTuck + 1.15f * airChestTuckBlend_) * invScale;
+            // Gentle, bounded bulk clearance so giant shoulders stay comfortably close to the camera
+            // (preserving natural bent elbows for weapons/staffs!) while still clearing bulky pecs!
+            const float bulkTuck = std::clamp(bodyBulk, 1.0f, 1.25f);
+            const float minNeckBelowEye   = (2.40f * bulkTuck + 0.90f * airChestTuckBlend_) * invScale;
+            const float minSpine2BelowEye = (3.40f * bulkTuck + 1.15f * airChestTuckBlend_) * invScale;
             const float minChestBackDist  = (1.05f * bulkTuck + 0.85f * airChestTuckBlend_) * invScale;
 
             if (IsValidPtr(bones_.neck)) {
@@ -999,8 +1009,8 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
                 }
             }
 
-            float maxDrop = (3.2f + 1.4f * airChestTuckBlend_) * invScale;
-            float maxBack = (2.6f + 0.8f * airChestTuckBlend_) * invScale;
+            float maxDrop = (2.6f + 1.4f * airChestTuckBlend_) * invScale;
+            float maxBack = (1.55f + 0.85f * airChestTuckBlend_) * invScale;
             dropNeeded = std::clamp(std::max(dropNeeded, 1.35f * airChestTuckBlend_ * invScale), 0.0f, maxDrop);
             backNeeded = std::clamp(std::max(backNeeded, 0.75f * airChestTuckBlend_ * invScale), 0.0f, maxBack);
 
@@ -1385,7 +1395,11 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             // the left hand directly onto this archetype's measured binary-mesh handle/shaft contact!
             ogre.SkeletonUpdateTransforms(skel);
             const MeleeWeaponProfile& mp = GetMeleeProfile(pose.meleeArchetype);
-            Vec3 rHandLivePos = ogre.OldNodeGetDerivedPosition(bones_.rHand);
+            // Account for wrist-to-palm center offset on extra-large hands (hBulk > 1.0) so BOTH hands
+            // wrap cleanly AROUND the staff/sword shaft instead of the shaft stabbing through the wrists!
+            const float palmExcess = std::clamp(handBulk - 1.0f, 0.0f, 1.40f);
+            Vec3 rPalmOffset = smoothRHandOri_.Rotate({0.52f * palmExcess, 0.0f, -0.16f * palmExcess}) * invScale;
+            Vec3 rHandLivePos = ogre.OldNodeGetDerivedPosition(bones_.rHand) + rPalmOffset;
             Quat livePropOri  = (smoothRPropOri_ * Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, PI * 0.5f)).Normalized();
 
             Vec3 localGrip = pose.useGuardGrip  ? mp.leftGuardGripLocal
@@ -1455,7 +1469,9 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             }
 
             float w = std::clamp(pose.leftHandOnWeaponWeight, 0.0f, 1.0f);
-            effLHandTarget = effLHandTarget + (weaponGripSkel - effLHandTarget) * w;
+            // Pull left wrist back by palmExcess along -fOrth so giant left palms/fingers grip AROUND the shaft!
+            Vec3 lWristForPalm = weaponGripSkel - fOrth * (0.48f * palmExcess * invScale);
+            effLHandTarget = effLHandTarget + (lWristForPalm - effLHandTarget) * w;
             effLHandRot.z += mp.leftHandPalmRoll * w;
 
             // Soft anatomical reach clamp so wide two-handed sweeps & thrusts never hyper-extend the left elbow!
@@ -1632,7 +1648,11 @@ void FirstPersonViewmodel::OnPreGetBoneMatrices(void* skel) {
             ? ((xp.fpHipPush + (xp.fpAdsPush - xp.fpHipPush) * GetFPAnimator().GetBlockBlend())
                * (1.0f - GetFPAnimator().GetReloadBlend() * 0.92f) * invScale)
             : 0.0f;
-        Vec3 desiredPropPos = handPos + fOrth * fpCrossbowPush;
+        // On extra-large hands (hBulk > 1.0), seat Bip01 Prop2 inside the scaled right palm/fingers
+        // center instead of at the wrist joint (0.00u change on standard 1.0x hands!).
+        const float palmExcess = isCrossbow ? 0.0f : std::clamp(handBulk - 1.0f, 0.0f, 1.40f);
+        Vec3 rPalmOffset = smoothRHandOri_.Rotate({0.52f * palmExcess, 0.0f, -0.16f * palmExcess}) * invScale;
+        Vec3 desiredPropPos = handPos + rPalmOffset + fOrth * fpCrossbowPush;
         // BINARY-VERIFIED MELEE BLADE ALIGNMENT:
         // All Kenshi melee meshes (Katana, Nodachi, Sabre, Falling Sun, Cleaver, Naginata) have:
         //   +Y = blade tip (UP), +Z = razor cutting edge & knuckle guard, -Z = blunt spine!

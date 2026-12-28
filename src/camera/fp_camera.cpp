@@ -589,14 +589,13 @@ void FirstPersonCamera::ApplyToCamera(void* cameraClass) {
     Vec3 desiredEye{};
     Vec3 flatF = GetFlatForward();
     // Scale eye clearance organically with character height & torso bulk (1.0x unchanged on normal humans;
-    // clears tall skulls and broad/bulky pectoral chests cleanly on giant/max-slider characters!)
+    // clears tall skulls and broad chests WITHOUT over-separating shoulders from the camera!)
     float hScale = std::clamp(charHeightScale_, 0.80f, 1.90f);
     float bBulk  = std::clamp(charBodyBulk_, 0.85f, 2.15f);
-    float effEyeUp  = cfg.eyeUpOffset * std::clamp(1.0f + (hScale - 1.0f) * 0.45f, 0.88f, 1.45f);
-    float effEyeFwd = cfg.eyeForward  * std::clamp(1.0f + (bBulk  - 1.0f) * 0.80f, 0.90f, 1.85f)
-                    + std::max(0.0f, bBulk - 1.12f) * 0.90f;
-    float airExtraFwd = (1.15f + std::max(0.0f, bBulk - 1.0f) * 0.65f) * airCamClearance_;
-    float airExtraUp  = (0.80f + std::max(0.0f, hScale - 1.0f) * 0.50f) * airCamClearance_;
+    float effEyeUp  = cfg.eyeUpOffset * std::clamp(1.0f + (hScale - 1.0f) * 0.35f, 0.88f, 1.30f);
+    float effEyeFwd = cfg.eyeForward  + std::clamp((bBulk - 1.0f) * 0.55f, 0.0f, 0.65f);
+    float airExtraFwd = (1.15f + std::max(0.0f, bBulk - 1.0f) * 0.40f) * airCamClearance_;
+    float airExtraUp  = (0.80f + std::max(0.0f, hScale - 1.0f) * 0.40f) * airCamClearance_;
     if (isDowned || isRestrained) {
         Vec3 liveHead{};
         if (kenshi.GetBoneWorldPosition(ch, "Bip01 Head", liveHead) &&
